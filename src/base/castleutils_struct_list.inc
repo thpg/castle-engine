@@ -36,6 +36,13 @@ type
       TTypeList = array [0 .. MaxInt div {$ifdef FPC}SizeOf(T){$else}(16 * 16){$endif} - 1] of T;
       PTypeList = ^TTypeList;
 
+    {$ifdef FPC}
+    { Move an exclusively owned dynamic array into a new, empty list.
+      Intended for unpublished numeric data, without item notifications.
+      Returns false if the list must be populated through its normal API. }
+    function InternalAdoptArray(var Source: specialize TArray<T>): Boolean;
+    {$endif}
+
     { Access the list contents through a pointer to an array of items.
 
       This is exactly the same pointer as @link(L), but the type is different:
@@ -168,6 +175,19 @@ type
 {$ifdef read_implementation}
 
 { TStructList ---------------------------------------------------------------- }
+
+{$ifdef FPC}
+function TStructList.InternalAdoptArray(var Source: specialize TArray<T>): Boolean;
+begin
+  Result := (Count = 0) and (Capacity = 0) and not Assigned(OnNotify);
+  if Result then
+  begin
+    FItems := Source;
+    FLength := Length(Source);
+    Source := nil;
+  end;
+end;
+{$endif}
 
 function TStructList{$ifndef FPC}<T>{$endif}.List: PTypeList;
 begin

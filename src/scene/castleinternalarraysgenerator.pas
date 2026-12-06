@@ -924,6 +924,8 @@ begin
         { Each AssignCoordinate, AssignAttribute will expand the IndexesFromCoordIndex,
           to specify vertexes multiple times in this case. }
         Arrays.Count := IndexesFromCoordIndex.Count;
+        Arrays.SourceCoordinateIndices:=TCardinalList.Create;
+        Arrays.SourceCoordinateIndices.Assign(IndexesFromCoordIndex);
         Assert(Arrays.Indexes = nil); // leaving Arrays.Indexes empty
       end;
 

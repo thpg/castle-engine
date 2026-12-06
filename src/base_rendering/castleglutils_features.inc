@@ -1167,7 +1167,8 @@ begin
     {$endif};
 
   FTextureNonPowerOfTwo :=
-    {$ifdef OpenGLES} true
+    {$if defined(CASTLE_WEBGL)} VersionWebGL_2
+    {$elseif defined(OpenGLES)} true
     {$else} Version_2_0 or HasExtension('GL_ARB_texture_non_power_of_two')
     {$endif};
 

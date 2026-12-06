@@ -151,16 +151,21 @@ end;
 procedure TCastleFastList{$ifndef FPC}<T>{$endif}.Add(const Item: T);
 const
   GrowCount = 4;
-  GrowFactor = 1.5;
 var
   NewCapacity: Integer;
 begin
   // make sure FCapacity is large enough
   if FCount = FCapacity then
   begin
-    NewCapacity := Max(FCapacity + GrowCount, Trunc(FCapacity * GrowFactor));
-    ReallocMem(FItems, NewCapacity * SizeOf(T));
-    FCapacity := NewCapacity;
+    { Integer growth avoids a Win64 FPC 3.2.2 -O2 miscompilation of
+      Max(Integer, Trunc(Double)): it allocated the correct buffer but
+      stored an uninitialized register as FCapacity. Keep allocation and
+      publishing the new capacity together in AllocateAtLeast, also so
+      allocation failure leaves the old list intact. }
+    NewCapacity := FCapacity + FCapacity div 2;
+    if NewCapacity < FCapacity + GrowCount then
+      NewCapacity := FCapacity + GrowCount;
+    AllocateAtLeast(NewCapacity);
   end;
   Assert(FCount < FCapacity);
 

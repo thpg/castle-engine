@@ -175,7 +175,8 @@ uses Classes, SysUtils, Generics.Collections,
   CastleShapes, CastleClassUtils, CastleInternalCompositeImage,
   CastleInternalGeometryArrays, CastleInternalArraysGenerator, CastleRendererInternalShader,
   CastleRendererInternalTextureEnv, CastleBoxes, CastleTransform, CastleRenderOptions,
-  CastleInternalShadowMaps, CastleInternalMeshIndexRanges, CastleInternalSpatialIndexStream;
+  CastleInternalShadowMaps, CastleInternalMeshIndexRanges, CastleInternalSpatialIndexStream,
+  CastleInternalSharedGeometry, CastleInternalResourceWarmup, CastleRenderInstance, CastleRenderInstanceGeometry;
 
 {$define read_interface}
 
@@ -198,12 +199,14 @@ type
 
 implementation
 
+
 uses Math,
   CastleStringUtils, CastleGLVersion, CastleLog, CastleInternalGLCubeMaps,
   X3DCameraUtils, CastleProjection, CastleRectangles, CastleTriangles,
   CastleCameras, CastleSceneInternalShape, CastleApplicationProperties,
   CastleRenderContext, CastleInternalGLUtils, CastleTimeUtils, CastleUriUtils,
-  CastleFrustum, CastleInternalPoseCache;
+  CastleFrustum, CastleInternalPoseCache, CastleInstanceBatches, CastleInstanceParameters, CastleInstanceDeformation,
+  CastleShaderPreparation;
 
 {$define read_implementation}
 

@@ -2863,6 +2863,7 @@ var
   I: Integer;
   RenderList: TCastleTransformList;
 begin
+  if Params.InternalRenderSelfOnly then Exit;
   if CheckVisible then
   begin
     PendingRemovals;

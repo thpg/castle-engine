@@ -1,5 +1,3 @@
-{ -*- buffer-read-only: t -*- }
-{ DON'T EDIT -- this file was automatically generated from "source/main_shading_gouraud.vs" }
 '/* Gouraud shading GLSL vertex shader. */' + LineEnding +
 '' + LineEnding +
 '/* Plug into PLUG-DECLARATIONS-EARLY things that need to be defined' + LineEnding +
@@ -12,6 +10,10 @@
 'attribute vec4 castle_Vertex;' + LineEnding +
 '#ifdef CASTLE_CACHE_DEFORMATION' + LineEnding +
 'uniform int castle_DeformationMode; // 0: original, 1: capture, 2: ready mesh' + LineEnding +
+'#ifdef CASTLE_INSTANCE_DEFORMATION' + LineEnding +
+'varying vec4 castle_CachedPositionPadded;' + LineEnding +
+'varying vec4 castle_CachedNormalPadded;' + LineEnding +
+'#endif' + LineEnding +
 'varying vec3 castle_CachedPosition;' + LineEnding +
 'varying vec3 castle_CachedNormal;' + LineEnding +
 'varying vec4 castle_CachedTangent;' + LineEnding +
@@ -71,6 +73,14 @@
 '/* CASTLE-MAIN-BEGIN */' + LineEnding +
 'void main(void)' + LineEnding +
 '{' + LineEnding +
+'  #ifdef CASTLE_INSTANCE_DEFORMATION_READY' + LineEnding +
+'  // The linked ready program has no active skin/PSD/cloth deformation inputs.' + LineEnding +
+'  vec4 vertex_object;' + LineEnding +
+'  vec3 normal_object;' + LineEnding +
+'  castle_LoadInstancePose(vertex_object,normal_object);' + LineEnding +
+'  skinMatrix = mat4(1.0);' + LineEnding +
+'  castle_CachedPosition = vertex_object.xyz;' + LineEnding +
+'  #else' + LineEnding +
 '  vec4 vertex_object = castle_Vertex;' + LineEnding +
 '  vec3 normal_object =' + LineEnding +
 '    #if defined(CASTLE_HAS_NORMALS)' + LineEnding +
@@ -94,10 +104,18 @@
 '  /* PLUG: vertex_object_space (vertex_object, normal_object) */' + LineEnding +
 '  #ifdef CASTLE_CACHE_DEFORMATION' + LineEnding +
 '  } else {' + LineEnding +
+'    #ifdef CASTLE_INSTANCE_DEFORMATION' + LineEnding +
+'    castle_LoadInstancePose(vertex_object,normal_object);' + LineEnding +
+'    #endif' + LineEnding +
 '    // Cached tangents have already received the native skin transform.' + LineEnding +
 '    skinMatrix = mat4(1.0);' + LineEnding +
 '  }' + LineEnding +
 '  castle_CachedPosition = vertex_object.xyz;' + LineEnding +
+'  #ifdef CASTLE_INSTANCE_DEFORMATION' + LineEnding +
+'  if (castle_DeformationMode == 1 || castle_DeformationMode == 3) {' + LineEnding +
+'  castle_CachedPositionPadded = vertex_object;' + LineEnding +
+'  castle_CachedNormalPadded = vec4(normal_object, 0.0);' + LineEnding +
+'  #endif' + LineEnding +
 '  castle_CachedNormal = normal_object;' + LineEnding +
 '  vec4 cache_tangent = vec4(0.0, 0.0, 0.0, 1.0);' + LineEnding +
 '  #ifdef CASTLE_CACHE_DEFORMATION_TANGENTS' + LineEnding +
@@ -105,11 +123,19 @@
 '  /* PLUG: tangent_object_space (cache_tangent) */' + LineEnding +
 '  #endif' + LineEnding +
 '  castle_CachedTangent = cache_tangent;' + LineEnding +
+'  #ifdef CASTLE_INSTANCE_DEFORMATION_FUSED' + LineEnding +
+'  if (castle_DeformationMode == 3)' + LineEnding +
+'    castle_StoreInstancePose(vertex_object,normal_object,cache_tangent);' + LineEnding +
+'  #endif' + LineEnding +
 '  if (castle_DeformationMode == 1) {' + LineEnding +
 '    gl_Position = vec4(0.0, 0.0, 0.0, 1.0);' + LineEnding +
 '    return;' + LineEnding +
 '  }' + LineEnding +
+'  #ifdef CASTLE_INSTANCE_DEFORMATION' + LineEnding +
+'  }' + LineEnding +
 '  #endif' + LineEnding +
+'  #endif' + LineEnding +
+'  #endif // CASTLE_INSTANCE_DEFORMATION_READY' + LineEnding +
 '' + LineEnding +
 '' + LineEnding +
 '  #ifdef CASTLE_BUGGY_GLSL_READ_VARYING' + LineEnding +

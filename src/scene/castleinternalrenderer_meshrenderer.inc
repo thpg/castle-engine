@@ -92,6 +92,8 @@ type
   private
     { Available inside RenderCoordinate* }
     Arrays: TGeometryArrays;
+    ProfileData:TCastleRenderVertexData;
+    ProfileStreams:TShapeProfileStreams;
     DeformationUniformsSkipped: Boolean;
     UniformTextureBase: Cardinal;
     function PerVertexColor: Boolean;
@@ -190,20 +192,22 @@ function TBaseCoordinateRenderer.CachedPoseDecision(
   const ProgramObject: TX3DShaderProgram): TPoseCacheDecision;
 var
   Input: TPoseCacheInput;
-  {$ifndef OpenGLES}C: TShapeCache;{$endif}
+  {$ifndef OpenGLES}C: TShapePoseCache;{$endif}
 begin
   Input := Default(TPoseCacheInput);
+  if Renderer.InstanceBatch<>nil then Exit(DecidePoseCache(Input));
   {$ifndef OpenGLES}
-  C := Shape.Cache;
+  C:=nil;if Shape.Cache<>nil then C:=Shape.Cache.PoseCache(Renderer.InstanceValues);
   if (C <> nil) and (ProgramObject <> nil) then
   begin
     Input.Frame := TFramesPerSecond.FrameId;
     Input.Revision := RenderOptions.CachedAnimationRevision;
+    if Renderer.InstanceValues<>nil then Input.Revision:=Renderer.InstanceValues.PoseRevision;
     Input.CacheEnabled := UseCachedRiderMeshes;
     Input.ProgramSupportsCache := ProgramObject.CachedDeformation;
     Input.HasSourceBuffer := Vbo[vtCoordinate] <> GLObjectNone;
-    Input.UniqueOwner := C.References = 1;
-    Input.Requested := RequireDeformedMeshBuffers or (Input.Revision <> 0) or
+    Input.UniqueOwner := (Renderer.InstanceValues<>nil)or(Shape.Cache.References=1);
+    Input.Requested := RequireDeformedMeshBuffers or
       (Renderer.RenderingCamera.Target = rtShadowMap) or (C.PoseFrame = Input.Frame);
     Input.PoseValid := C.PoseValid;
     Input.PoseBuffersReady := (C.PoseVbo[0] <> GLObjectNone) and
@@ -262,7 +266,7 @@ var
 
   procedure EnableVertexAttrib(GLSLProgram: TGLSLProgram);
   var
-    I: Integer;
+    I,P: Integer;Stride:Cardinal;Offset:PtrUInt;
     A: TGLSLAttribute;
   begin
     for I := 0 to Arrays.Attribs.Count - 1 do
@@ -279,15 +283,21 @@ var
           GLSLProgram.WarnMissingAttribute(Arrays.Attribs[I].Name);
         Continue;
       end;
+      Stride:=Arrays.AttributeSize;Offset:=Arrays.GLSLAttribute(Arrays.Attribs[I]);
+      P:=-1;if ProfileData<>nil then P:=ProfileData.AttributeIndex(Arrays.Attribs[I].Name);
+      if P>=0 then begin
+        RenderContext.BindBuffer[btArray]:=ProfileStreams.Attribute;
+        Stride:=ProfileData.AttributeStride;Offset:=ProfileData.Attributes[P].Offset;
+      end else RenderContext.BindBuffer[btArray]:=Vbo[vtAttribute];
       case Arrays.Attribs[I].AType of
-        atFloat  : A.EnableArraySingle (Vao, Arrays.AttributeSize, Arrays.GLSLAttribute(Arrays.Attribs[I]));
+        atFloat  : A.EnableArraySingle (Vao, Stride, Offset);
 
-        atVector2: A.EnableArrayVector2(Vao, Arrays.AttributeSize, Arrays.GLSLAttribute(Arrays.Attribs[I]));
-        atVector3: A.EnableArrayVector3(Vao, Arrays.AttributeSize, Arrays.GLSLAttribute(Arrays.Attribs[I]));
-        atVector4: A.EnableArrayVector4(Vao, Arrays.AttributeSize, Arrays.GLSLAttribute(Arrays.Attribs[I]));
+        atVector2: A.EnableArrayVector2(Vao, Stride, Offset);
+        atVector3: A.EnableArrayVector3(Vao, Stride, Offset);
+        atVector4: A.EnableArrayVector4(Vao, Stride, Offset);
 
-        atMatrix3: A.EnableArrayMatrix3(Vao, Arrays.AttributeSize, Arrays.GLSLAttribute(Arrays.Attribs[I]));
-        atMatrix4: A.EnableArrayMatrix4(Vao, Arrays.AttributeSize, Arrays.GLSLAttribute(Arrays.Attribs[I]));
+        atMatrix3: A.EnableArrayMatrix3(Vao, Stride, Offset);
+        atMatrix4: A.EnableArrayMatrix4(Vao, Stride, Offset);
 
         {$ifndef COMPILER_CASE_ANALYSIS}
         else raise EInternalError.Create('Arrays.Attribs[I].AType?');
@@ -374,19 +384,36 @@ var
 
     { Pass shader uniforms for Physical (PBR) lighting calculation. }
     procedure MaterialPhysical(const M: TPhysicalMaterialInfo);
+    var N:TPhysicalMaterialNode;
     begin
       Assert(Shader.LightingModel = lmPhysical); // should be set by InitializeLightingModel
+      if (Renderer.InstanceValues<>nil) and (M.Node is TPhysicalMaterialNode) then begin
+        N:=TPhysicalMaterialNode(M.Node);
+        CurrentMeshShader.UniformCastle_MaterialBaseAlpha.SetValue(Vector4(
+          TSFColor(ResolveInstanceValue(Renderer.InstanceValues,N.FdBaseColor)).Value,M.Opacity));
+        CurrentMeshShader.UniformCastle_MaterialEmissive.SetValue(
+          TSFColor(ResolveInstanceValue(Renderer.InstanceValues,N.FdEmissiveColor)).Value);
+        CurrentMeshShader.UniformCastle_MaterialMetallic.SetValue(
+          TSFFloat(ResolveInstanceValue(Renderer.InstanceValues,N.FdMetallic)).Value);
+        CurrentMeshShader.UniformCastle_MaterialRoughness.SetValue(
+          TSFFloat(ResolveInstanceValue(Renderer.InstanceValues,N.FdRoughness)).Value);
+      end else begin
       CurrentMeshShader.UniformCastle_MaterialBaseAlpha.SetValue(Vector4(M.BaseColor, M.Opacity));
       CurrentMeshShader.UniformCastle_MaterialEmissive.SetValue(M.EmissiveColor);
       CurrentMeshShader.UniformCastle_MaterialMetallic.SetValue(M.Metallic);
       CurrentMeshShader.UniformCastle_MaterialRoughness.SetValue(M.Roughness);
+      end;
     end;
 
     { Pass shader uniforms for unlit lighting calculation. }
     procedure MaterialUnlit(const M: TUnlitMaterialInfo);
     begin
       Assert(Shader.LightingModel = lmUnlit); // should be set by InitializeLightingModel
-      CurrentMeshShader.UniformCastle_MaterialEmissiveAlpha.SetValue(Vector4(M.EmissiveColor, M.Opacity));
+      if (Renderer.InstanceValues<>nil)and(M.Node is TUnlitMaterialNode)then
+        CurrentMeshShader.UniformCastle_MaterialEmissiveAlpha.SetValue(Vector4(
+          TSFColor(ResolveInstanceValue(Renderer.InstanceValues,
+            TUnlitMaterialNode(M.Node).FdEmissiveColor)).Value,M.Opacity))
+      else CurrentMeshShader.UniformCastle_MaterialEmissiveAlpha.SetValue(Vector4(M.EmissiveColor, M.Opacity));
     end;
 
     { Pass shader uniforms for unlit (with explicit color) lighting calculation. }
@@ -394,6 +421,18 @@ var
     begin
       Assert(Shader.LightingModel = lmUnlit); // should be set by InitializeLightingModel
       CurrentMeshShader.UniformCastle_MaterialEmissiveAlpha.SetValue(Color);
+    end;
+
+    function InstanceMainColor(const M:TMaterialInfo):TVector3;
+    begin
+      Result:=M.MainColor;
+      if Renderer.InstanceValues=nil then Exit;
+      if M.Node is TPhysicalMaterialNode then
+        Result:=TSFColor(ResolveInstanceValue(Renderer.InstanceValues,
+          TPhysicalMaterialNode(M.Node).FdBaseColor)).Value
+      else if M.Node is TUnlitMaterialNode then
+        Result:=TSFColor(ResolveInstanceValue(Renderer.InstanceValues,
+          TUnlitMaterialNode(M.Node).FdEmissiveColor)).Value;
     end;
 
   begin
@@ -413,7 +452,7 @@ var
         which would usually be black.
         RenderOptions.Lighting = false is a debug rendering anyway, not covered
         by X3D spec equations. }
-      MaterialUnlitExplicit(Vector4(Shader.Material.MainColor, Shader.Material.Opacity))
+      MaterialUnlitExplicit(Vector4(InstanceMainColor(Shader.Material), Shader.Material.Opacity))
     else
     if Arrays.ForceUnlit then
       MaterialUnlitExplicit(Arrays.ForcedUnlitColor)
@@ -435,7 +474,7 @@ var
   {$ifndef OpenGLES}
   const PoseStride = 10 * SizeOf(Single);
   var
-    C: TShapeCache;
+    C: TShapePoseCache;
     P: TX3DShaderProgram;
     Frame: QWord;
     Decision: TPoseCacheDecision;
@@ -445,20 +484,32 @@ var
     {$ifndef OpenGLES}
     if not (CurrentMeshShader is TX3DShaderProgram) then Exit;
     P := TX3DShaderProgram(CurrentMeshShader);
+    if Renderer.InstanceBatch<>nil then begin
+      TInstanceDrawBatch(Renderer.InstanceBatch).PrepareDeformation(P);
+      Exit;
+    end;
     Decision := CachedPoseDecision(P);
     { Re-evaluate immediately before use. If an intervening resource operation
       invalidated reuse, restore all omitted inputs before TF/direct rendering.
       Do not retain cache/program pointers across the uniform preparation. }
     if DeformationUniformsSkipped and not Decision.SkipDeformationUniforms then
     begin
-      Shader.SetDynamicUniforms(P, False);
-      BoundTextureUnits := UniformTextureBase;
-      P.SetupUniforms(BoundTextureUnits);
+      P.InstanceValues := Renderer.InstanceValues;
+      try
+        Shader.SetDynamicUniforms(P, False);
+        BoundTextureUnits := UniformTextureBase;
+        P.SetupUniforms(BoundTextureUnits);
+      finally
+        P.InstanceValues := nil;
+      end;
       DeformationUniformsSkipped := False;
     end;
     if P.CachedDeformation then P.SetUniform('castle_DeformationMode', 0);
-    C := Shape.Cache;
-    if C = nil then Exit;
+    if Shape.Cache=nil then Exit;
+    C:=Shape.Cache.PoseCache(Renderer.InstanceValues);
+    { This draw selected the ordinary layout for this instance. Its current
+      output supersedes any range published by an earlier instanced draw. }
+    if C.SharedLease<>nil then C.SharedLease:=nil;
     Frame := Decision.Frame;
     if not Decision.Enabled then
     begin
@@ -535,6 +586,83 @@ var
     {$endif}
   end;
 
+  function WarmLayoutKey: string;
+  var UnitIndex, AttrIndex: Integer; PreviousUnit: GLint;
+    procedure TextureKind(const Binding, Target: TGLenum);
+    var Name, Format: GLint;
+    begin
+      glGetIntegerv(Binding,@Name);
+      Format:=0;
+      if Name<>0 then begin
+        {$ifndef OpenGLES}
+        glGetTexLevelParameteriv(Target,0,GL_TEXTURE_INTERNAL_FORMAT,@Format);
+        {$else}
+        { GLES 2 has no level-format query. Be conservative there: the same
+          texture object is reusable; distinct objects may warm separately. }
+        Format:=Name;
+        {$endif}
+      end;
+      Result:=Result+','+IntToStr(Format);
+    end;
+  begin
+    Result:=IntToStr(Arrays.CoordinateSize)+':'+IntToStr(Arrays.AttributeSize)+
+      ':'+IntToStr(Ord(Arrays.Primitive))+':'+IntToStr(Ord(Arrays.HasTangent))+
+      ':'+IntToStr(Ord(Arrays.ColorType))+':'+IntToStr(Ord(Arrays.ColorMode))+
+      ':'+IntToStr(Ord(Arrays.HasFogCoord))+':'+IntToStr(Ord(Arrays.FogDirectValues))+
+      ':'+IntToStr(Ord(Arrays.HasSkinWeights0))+':'+IntToStr(Ord(Arrays.HasSkinJoints0));
+    for AttrIndex:=0 to Arrays.Attribs.Count-1 do
+      with Arrays.Attribs[AttrIndex] do
+        Result:=Result+'|a'+IntToStr(Length(Name))+':'+Name+':'+IntToStr(Ord(AType))+':'+IntToStr(Offset);
+    for AttrIndex:=0 to Arrays.TexCoords.Count-1 do begin
+      Result:=Result+'|t'+IntToStr(AttrIndex);
+      if Arrays.TexCoords[AttrIndex]=nil then Result:=Result+'-'
+      else with Arrays.TexCoords[AttrIndex] do begin
+        Result:=Result+':'+IntToStr(Ord(Generation));
+        if Generation=tgExplicit then Result:=Result+':'+IntToStr(Dimensions)+':'+IntToStr(Offset);
+      end;
+    end;
+    {$ifdef CASTLE_WEBGL}
+    { WebGL texture bindings are objects, not integer GL names. The native
+      getIntegerv path cannot identify them. Keep warmup conservative per
+      geometry until the renderer exposes portable bound-format metadata. }
+    Result:=Result+'|web-shape:'+IntToStr(PtrUInt(Geometry));
+    {$else}
+    { Queries exist ONLY in the loading scope, after all material/effect
+      textures are bound. Include actual formats (including driver fallback),
+      never assume an RGBA image was uploaded as an RGBA float texture. }
+    glGetIntegerv(GL_ACTIVE_TEXTURE,@PreviousUnit);
+    try
+      for UnitIndex:=0 to Integer(BoundTextureUnits)-1 do begin
+        TRenderer.ActiveTexture(UnitIndex);
+        Result:=Result+'|tex'+IntToStr(UnitIndex);
+        TextureKind(GL_TEXTURE_BINDING_2D,GL_TEXTURE_2D);
+        TextureKind(GL_TEXTURE_BINDING_CUBE_MAP,GL_TEXTURE_CUBE_MAP_POSITIVE_X);
+        {$ifndef OpenGLES}
+        TextureKind(GL_TEXTURE_BINDING_3D,GL_TEXTURE_3D);
+        {$endif}
+      end;
+    finally TRenderer.ActiveTexture(PreviousUnit-GL_TEXTURE0) end;
+    {$endif}
+  end;
+
+  procedure DrawElements(const Mode: TGLenum;const Count:Integer;const Indices:Pointer);
+  begin
+    {$ifndef OpenGLES}
+    if Renderer.InstanceBatch<>nil then
+      glDrawElementsInstanced(Mode,Count,GLIndexConst,Indices,TInstanceDrawBatch(Renderer.InstanceBatch).Count)
+    else
+    {$endif}
+      glDrawElements(Mode,Count,GLIndexConst,Indices);
+  end;
+  procedure DrawArrays(const Mode:TGLenum;const First,Count:Integer);
+  begin
+    {$ifndef OpenGLES}
+    if Renderer.InstanceBatch<>nil then
+      glDrawArraysInstanced(Mode,First,Count,TInstanceDrawBatch(Renderer.InstanceBatch).Count)
+    else
+    {$endif}
+      glDrawArrays(Mode,First,Count);
+  end;
 const
   ToMode: array [TGeometryPrimitive] of TGLenum = (
     GL_TRIANGLES,
@@ -545,9 +673,11 @@ const
     GL_LINES,
     GL_POINTS
   );
+  WarmMinimum: array [TGeometryPrimitive] of Cardinal = (3, 3, 3, 2, 2, 2, 1);
+  WarmElementLimit = 24;
 var
   I: Integer;
-  First: Cardinal;
+  First, WarmCount: Cardinal;
   Mode: TGLenum;
   TexCoordAttrib: TGLSLAttribute;
   ProfileStarted: TTimerResult;
@@ -559,6 +689,9 @@ var
   RangeFrustum: TFrustum;
   MeshDrawCalls: Cardinal;
   MultiRangeDraw: Boolean;
+  WarmProgram: TShaderProgramCache;
+  WarmKeys: TStringList;
+  WarmKey: String;
   {$ifdef REZVIVO_STARTUP_TIMING}
   TimingStart: QWord;
   {$endif}
@@ -569,14 +702,29 @@ begin
   DeformationUniformsSkipped := False;
 
   if ProfileSharedEffects then ProfileStarted := Timer;
+  try
   RenderCoordinateBegin;
   if ProfileSharedEffects then begin
     MeshBeginSeconds := MeshBeginSeconds + TimerSeconds(Timer, ProfileStarted);
     ProfileStarted := Timer;
   end;
-  try
     if not PrepareRenderShape then
     begin
+      WarmKeys:=nil;WarmKey:='';
+      if ResourceWarmupActive then begin
+        if (Arrays.Count=0) or (Arrays.HasIndexes and (Arrays.IndexesCount=0)) then Exit;
+        WarmProgram:=Shape.ProgramCache[Renderer.FPass];
+        if (WarmProgram<>nil) and (WarmProgram.ShaderProgram=CurrentMeshShader) then begin
+          if WarmProgram.WarmLayouts=nil then WarmProgram.WarmLayouts:=NewResourceWarmupKeys;
+          WarmKeys:=WarmProgram.WarmLayouts;
+        end;
+        WarmKey:=WarmLayoutKey;
+        if WarmKeys=nil then
+          { Custom/fixed-function fallback is scoped to this loading model.
+            It never shares a stale/recycled program address across models. }
+          WarmKey:=IntToStr(PtrUInt(CurrentMeshShader))+'|'+WarmKey;
+        if not ResourceWarmupAllows(WarmKeys,WarmKey) then Exit;
+      end;
       { Initialize vertex arrays that we we will use with indexed nodes. }
       if Vbo[vtCoordinate] <> GLObjectNone then
         RenderContext.BindBuffer[btArray] := Vbo[vtCoordinate];
@@ -596,7 +744,7 @@ begin
           that do not use this optional uniform. }
         if CurrentMeshShader.UniformCastle_ModelMatrix.Location <> GLUniformLocationNone then
           CurrentMeshShader.UniformCastle_ModelMatrix.SetValue(
-            Shader.SceneTransform * Shape.State.Transformation.Transform);
+            Shader.SceneTransform * ResolveInstanceTransform(Renderer.InstanceValues,Shape,Shape.State.Transformation.Transform));
         CurrentMeshShader.UniformCastle_ProjectionMatrix.SetValue(RenderContext.ProjectionMatrix);
         if Shader.NeedsNormals then
           CurrentMeshShader.SetNormalMatrix(ShapeModelView);
@@ -753,20 +901,55 @@ begin
       Mode := ToMode[Arrays.Primitive];
       First := 0;
       MeshDrawCalls := 0;
+      if Arrays.HasIndexes and (Vbo[vtIndex] <> GLObjectNone) then
+      begin
+        RenderContext.CurrentVao := Vao;
+        RenderContext.BindBuffer[btElementArray] := Vbo[vtIndex];
+      end;
+
+      if ResourceWarmupActive and (Renderer.InstanceBatch = nil) then
+      begin
+        { A resource pass prepares the complete buffers, textures, shader and
+          vertex layout above, but need not shade the entire tile. Exercise
+          a small real segment with the same topology and index type.
+          Full pose capture above is retained. Never truncate an instance
+          batch: fused deformation publishes its complete vertex stream. }
+        if Arrays.HasIndexes then WarmCount := Arrays.IndexesCount
+        else WarmCount := Arrays.Count;
+        if Arrays.Counts <> nil then
+        begin
+          WarmCount := 0;
+          for I := 0 to Arrays.Counts.Count - 1 do
+          begin
+            if Arrays.Counts[I] >= WarmMinimum[Arrays.Primitive] then
+            begin
+              WarmCount := Arrays.Counts[I];
+              Break;
+            end;
+            First := First + Arrays.Counts[I];
+          end;
+        end;
+        if WarmCount > WarmElementLimit then WarmCount := WarmElementLimit;
+        if Arrays.Primitive = gpTriangles then WarmCount := (WarmCount div 3) * 3
+        else if Arrays.Primitive = gpLines then WarmCount := (WarmCount div 2) * 2;
+        if WarmCount >= WarmMinimum[Arrays.Primitive] then
+        begin
+          if Arrays.HasIndexes then
+            DrawElements(Mode, WarmCount, Pointer(Arrays.IndexesPtr(First)))
+          else
+            DrawArrays(Mode, First, WarmCount);
+          MeshDrawCalls := 1;
+        end;
+      end else
       if Arrays.HasIndexes then
       begin
-        if Vbo[vtIndex] <> GLObjectNone then
-        begin
-          RenderContext.CurrentVao := Vao;
-          RenderContext.BindBuffer[btElementArray] := Vbo[vtIndex];
-        end;
 
         if Arrays.Counts = nil then
         begin
           RangeCulling := Shape.Cache.IndexRangeCulling;
           MultiRangeDraw := False;
           {$ifndef OpenGLES}
-          MultiRangeDraw := (Vbo[vtIndex] <> GLObjectNone) and
+          MultiRangeDraw := (Renderer.InstanceBatch=nil) and (Vbo[vtIndex] <> GLObjectNone) and
             Assigned(glMultiDrawElements);
           {$endif}
           SpatialDraw:=False;
@@ -811,8 +994,7 @@ begin
             { The active projection contains each world-cache layer's near
               and far planes. Never reuse the main camera's frustum here:
               reflections, shadow maps and editor views have their own. }
-            RangeFrustum.Init(RenderContext.ProjectionMatrix, ShapeModelView);
-            RangeCulling.Select(RangeFrustum, StaticIndexCullMergeGapTriangles,
+            RangeCulling.SelectView(RenderContext.ProjectionMatrix, ShapeModelView, StaticIndexCullMergeGapTriangles,
               StaticIndexCullMultiDrawMaxRanges);
             {$ifndef OpenGLES}
             if MultiRangeDraw and (RangeCulling.RangeCount > 1) then
@@ -838,8 +1020,7 @@ begin
             Inc(StaticIndexCullTestedNodes, RangeCulling.TestedNodes);
           end else
           begin
-            glDrawElements(Mode, Arrays.IndexesCount,
-              GLIndexConst, Pointer(Arrays.IndexesPtr(First)));
+            DrawElements(Mode, Arrays.IndexesCount, Pointer(Arrays.IndexesPtr(First)));
             MeshDrawCalls := 1;
           end;
         end
@@ -847,8 +1028,7 @@ begin
         begin
           for I := 0 to Arrays.Counts.Count - 1 do
           begin
-            glDrawElements(Mode, Arrays.Counts[I],
-              GLIndexConst, Pointer(Arrays.IndexesPtr(First)));
+            DrawElements(Mode, Arrays.Counts[I], Pointer(Arrays.IndexesPtr(First)));
             First := First + Arrays.Counts[I];
           end;
           MeshDrawCalls := Arrays.Counts.Count;
@@ -857,19 +1037,22 @@ begin
       begin
         if Arrays.Counts = nil then
         begin
-          glDrawArrays(Mode, First, Arrays.Count);
+          DrawArrays(Mode, First, Arrays.Count);
           MeshDrawCalls := 1;
         end
         else
         begin
           for I := 0 to Arrays.Counts.Count - 1 do
           begin
-            glDrawArrays(Mode, First, Arrays.Counts[I]);
+            DrawArrays(Mode, First, Arrays.Counts[I]);
             First := First + Arrays.Counts[I];
           end;
           MeshDrawCalls := Arrays.Counts.Count;
         end;
       end;
+
+      if Renderer.InstanceBatch<>nil then
+        TInstanceDrawBatch(Renderer.InstanceBatch).CompleteDeformation(MeshDrawCalls>0);
 
       {$ifdef REZVIVO_STARTUP_TIMING}
       if (GetTickCount64 - TimingStart >= 100) and (CurrentMeshShader <> nil) then
@@ -882,6 +1065,13 @@ begin
       end;
       { update Renderer.Statistics.DrawCalls }
       Inc(Renderer.Statistics^.DrawCalls, MeshDrawCalls);
+      if Renderer.InstanceBatch<>nil then begin
+        Inc(CharacterInstanceDraws,MeshDrawCalls);
+        if MeshDrawCalls>0 then TInstanceDrawBatch(Renderer.InstanceBatch).Submitted:=True;
+        Inc(CharacterInstancedShapes,TInstanceDrawBatch(Renderer.InstanceBatch).Count);
+      end;
+      if ResourceWarmupActive and (MeshDrawCalls>0) then
+        ResourceWarmupDrawn(WarmKeys,WarmKey);
 
       { We disable arrays explicitly. We could alternatively try
         glPushClientAttrib(GL_CLIENT_VERTEX_ARRAY_BIT), but
@@ -891,6 +1081,7 @@ begin
       DisableArrays;
     end;
   finally
+    if Renderer.InstanceBatch<>nil then TInstanceDrawBatch(Renderer.InstanceBatch).Unbind;
     RenderCoordinateEnd;
     if ProfileSharedEffects then
       MeshEndSeconds := MeshEndSeconds + TimerSeconds(Timer, ProfileStarted);
@@ -1394,17 +1585,24 @@ var
   CurrentX3DProgram: TX3DShaderProgram;
   Pass: TTotalRenderingPass;
   ProfileStarted: TTimerResult;
+  InstanceSourceGeometryId,InstanceProfileGeometryId:QWord;
+  VariantIndex,VariantShift:Integer;
+  NextProgramCache:TShaderProgramCache;
 begin
   inherited;
 
   if ProfileSharedEffects then ProfileStarted := Timer;
   InitializeLightingModel;
 
-  Shader.DepthOnly := UseFastShadowShaders and
-    (Renderer.RenderingCamera.Target = rtShadowMap);
+  Shader.DepthOnly := (UseFastShadowShaders or(Renderer.InstanceValues<>nil)) and
+    (Renderer.RenderingCamera.Target in [rtShadowMap,rtVarianceShadowMap]);
+  Shader.VarianceShadowMap:=Renderer.RenderingCamera.Target=rtVarianceShadowMap;
 
   {$ifndef OpenGLES}
   Shader.CacheDeformation := Shader.NeedsSkinWeightsJoints and
+    ((Renderer.InstanceBatch=nil)or(TInstanceDrawBatch.DeformationSupported and
+      (ExportInstancePoseRanges or UseCharacterDeformationCheapShapes or
+       TInstanceDrawBatch(Renderer.InstanceBatch).ExpensiveDeformation))) and
     GLFeatures.TransformFeedbackVaryings and
     Assigned(glTransformFeedbackVaryings) and Assigned(glBeginTransformFeedback) and
     Assigned(glBindBufferBase) and CacheEffectEnabled;
@@ -1413,6 +1611,7 @@ begin
 
   if CustomShaders <> nil then
   begin
+    if Renderer.InstanceBatch<>nil then raise EInstanceBatchUnsupported.Create('Custom instance shader');
     CurrentMeshShader := CustomShaders.Shader[Shader.AlphaTest];
   end else
   begin
@@ -1436,6 +1635,24 @@ begin
       ((ColorSpace = csLinearWhenPhysicalMaterial) and
        (Shader.Material is TPhysicalMaterialInfo));
 
+    if Renderer.InstanceBatch<>nil then begin
+      Shader.InstanceBindings:=TInstanceDrawBatch(Renderer.InstanceBatch).Bindings;
+      Shader.InstanceBindingKey:=TInstanceDrawBatch(Renderer.InstanceBatch).BindingKey;
+      Shader.OptionalRigidInstance:=TInstanceDrawBatch(Renderer.InstanceBatch).RigidColor;
+      Shader.InstanceDirectionalLights:=TInstanceDrawBatch(Renderer.InstanceBatch).DirectionalLights;
+      InstanceSourceGeometryId:=0;InstanceProfileGeometryId:=0;
+      if Shape.Cache<>nil then InstanceSourceGeometryId:=Shape.Cache.DeformedGeometryId;
+      if ProfileStreams<>nil then InstanceProfileGeometryId:=ProfileStreams.GeometryId;
+      TInstanceDrawBatch(Renderer.InstanceBatch).PlanDeformation(
+        Shader.CacheDeformation,Arrays.Count,InstanceSourceGeometryId,InstanceProfileGeometryId,
+        ExportInstancePoseRanges or (UseCachedRiderMeshes and(Renderer.RenderingCamera.Target in[rtShadowMap,rtVarianceShadowMap])),
+        ExportInstancePoseRanges and Shader.NeedsSkinWeightsJoints);
+      { One native shader handles both capture and replay. A new pose or a
+        different selection of the same crowd cannot require another link. }
+      Shader.CacheDeformationReady:=TInstanceDrawBatch(Renderer.InstanceBatch).DeformationReady and not ExportInstancePoseRanges;
+      Shader.CacheDeformationFused:=TInstanceDrawBatch(Renderer.InstanceBatch).DeformationFused;
+    end;
+
     if not GLFeatures.EnableFixedFunction then
     begin
       Pass := Renderer.FPass;
@@ -1452,11 +1669,36 @@ begin
             Pass
           ]);
 
-        if Shape.ProgramCache[Pass] <> nil then
-          RendererCache.Program_DecReference(Shape.ProgramCache[Pass]);
-
-        Shape.ProgramCache[Pass] := RendererCache.Program_IncReference(
-          Shader, Shape.NiceName);
+        if (Renderer.InstanceValues<>nil)or(Length(Shape.ProgramCacheVariants[Pass])<>0)then begin
+          if Length(Shape.ProgramCacheVariants[Pass])=0 then
+            SetLength(Shape.ProgramCacheVariants[Pass],8);
+          NextProgramCache:=nil;
+          for VariantIndex:=0 to High(Shape.ProgramCacheVariants[Pass])do
+            if(Shape.ProgramCacheVariants[Pass][VariantIndex]<>nil)and
+              (Shape.ProgramCacheVariants[Pass][VariantIndex].Hash=Shader.CodeHash)then begin
+              NextProgramCache:=Shape.ProgramCacheVariants[Pass][VariantIndex];
+              for VariantShift:=VariantIndex+1 to High(Shape.ProgramCacheVariants[Pass])do
+                Shape.ProgramCacheVariants[Pass][VariantShift-1]:=Shape.ProgramCacheVariants[Pass][VariantShift];
+              Shape.ProgramCacheVariants[Pass][High(Shape.ProgramCacheVariants[Pass])]:=nil;
+              Break;
+            end;
+          { Link first: an unsupported batch must leave all old owners intact. }
+          if NextProgramCache=nil then
+            NextProgramCache:=RendererCache.Program_IncReference(Shader,Shape.NiceName);
+          if Shape.ProgramCache[Pass]<>nil then begin
+            VariantIndex:=High(Shape.ProgramCacheVariants[Pass]);
+            if Shape.ProgramCacheVariants[Pass][VariantIndex]<>nil then
+              RendererCache.Program_DecReference(Shape.ProgramCacheVariants[Pass][VariantIndex]);
+            for VariantShift:=VariantIndex downto 1 do
+              Shape.ProgramCacheVariants[Pass][VariantShift]:=Shape.ProgramCacheVariants[Pass][VariantShift-1];
+            Shape.ProgramCacheVariants[Pass][0]:=Shape.ProgramCache[Pass];
+          end;
+          Shape.ProgramCache[Pass]:=NextProgramCache;
+        end else begin
+          if Shape.ProgramCache[Pass]<>nil then
+            RendererCache.Program_DecReference(Shape.ProgramCache[Pass]);
+          Shape.ProgramCache[Pass]:=RendererCache.Program_IncReference(Shader,Shape.NiceName);
+        end;
       end;
 
       Assert(Shape.ProgramCache[Pass] <> nil);
@@ -1468,8 +1710,15 @@ begin
         MeshShaderSeconds := MeshShaderSeconds + TimerSeconds(Timer, ProfileStarted);
       if CurrentX3DProgram <> nil then // may be nil on desktops
       begin
-        DeformationUniformsSkipped := CachedPoseDecision(CurrentX3DProgram).SkipDeformationUniforms;
-        Shader.SetDynamicUniforms(CurrentX3DProgram, DeformationUniformsSkipped);
+        CurrentX3DProgram.InstanceValues := Renderer.InstanceValues;
+        DeformationUniformsSkipped :=
+          CachedPoseDecision(CurrentX3DProgram).SkipDeformationUniforms;
+        try
+          Shader.SetDynamicUniforms(CurrentX3DProgram, DeformationUniformsSkipped);
+        except
+          CurrentX3DProgram.InstanceValues := nil;
+          raise;
+        end;
       end;
     end else
       CurrentMeshShader := nil;
@@ -1481,7 +1730,17 @@ begin
   if CurrentMeshShader <> nil then
   begin
     UniformTextureBase := BoundTextureUnits;
-    CurrentMeshShader.SetupUniforms(BoundTextureUnits);
+    try
+      CurrentMeshShader.SetupUniforms(BoundTextureUnits);
+    finally
+      if CurrentMeshShader is TX3DShaderProgram then
+        TX3DShaderProgram(CurrentMeshShader).InstanceValues := nil;
+    end;
+    if Renderer.InstanceBatch<>nil then begin
+      if not(CurrentMeshShader is TX3DShaderProgram)then
+        raise EInstanceBatchUnsupported.Create('Non-X3D instance shader');
+      TInstanceDrawBatch(Renderer.InstanceBatch).Bind(TX3DShaderProgram(CurrentMeshShader),BoundTextureUnits);
+    end;
   end;
   if ProfileSharedEffects then
     MeshTextureSeconds := MeshTextureSeconds + TimerSeconds(Timer, ProfileStarted);

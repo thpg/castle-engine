@@ -548,6 +548,7 @@ type
       by Shapes.Traverse.
       Never zero. }
     FShapesHash: TShapesHash;
+    FAllLodShapesHash: TShapesHash;
     FSnapshotIdentity, FSnapshotRevision, FFixedLodSnapshotRevision: QWord;
 
     FExposeTransforms: TStrings;
@@ -1299,6 +1300,11 @@ type
     procedure ScheduleChangedAll(const OnlyAdditions: Boolean = false);
     procedure BeginChangesSchedule;
     procedure EndChangesSchedule;
+
+    { Complete queued node transformations and native skin palettes without
+      advancing scene time. Shared render evaluators are not spatial scenes
+      and do not receive Update or LocalRender. Call before taking a snapshot. }
+    procedure InternalFlushTransformations;
     { @groupEnd }
 
     { Returns short information about the scene.
@@ -2158,9 +2164,13 @@ type
     {$endif}
 
     { @exclude }
-    procedure InternalIncShapesHash;
+    procedure InternalIncShapesHash(const CameraLodSelectionOnly: Boolean = False);
     { @exclude }
     property InternalShapesHash: TShapesHash read FShapesHash;
+    { Ordinal revision of TraverseAllLods. Camera LOD selection changes the
+      ordinary shape list but not this traversal. Switch, visibility and tree
+      changes still invalidate it. Pose transforms do not change the ordinal. }
+    property InternalAllLodShapesHash: TShapesHash read FAllLodShapesHash;
     { Stable identity is never a recycled object address. Snapshot revision
       covers geometry, visibility and material changes, not render uniforms. }
     property InternalSnapshotIdentity: QWord read FSnapshotIdentity;
@@ -2499,7 +2509,7 @@ procedure SceneLifecycleLog(const AMsg: String);
 implementation
 
 uses Math, DateUtils,
-  X3DCameraUtils, CastleStringUtils, CastleLog,
+  X3DCameraUtils, CastleStringUtils, CastleLog, CastleInternalResourceWarmup,
   X3DLoad, CastleUriUtils, CastleQuaternions, CastleShapeInternalShadowVolumes;
 
 {$define read_implementation}
@@ -3202,6 +3212,7 @@ begin
   FRootNode := nil;
   FOwnsRootNode := true;
   FShapesHash := 1;
+  FAllLodShapesHash := 1;
   {$if defined(WASI) and not defined(FPC_WASM_THREADS)}
   Inc(SnapshotIdentitySerial);
   FSnapshotIdentity := QWord(SnapshotIdentitySerial);
@@ -5142,7 +5153,9 @@ var
 
   procedure HandleChangeScreenEffectEnabled;
   begin
-    (ANode as TScreenEffectNode).InternalRendererResourceFree;
+    { Enabled only adds/removes a pass from the render chain. Keep its prepared
+      program for the next toggle; source changes and GL context loss still
+      invalidate renderer resources through their normal paths. }
     VisibleChangeHere([vcVisibleNonGeometry]);
   end;
 
@@ -8423,6 +8436,16 @@ begin
     Result := inherited PropertySections(PropertyName);
 end;
 
+procedure TCastleSceneCore.InternalFlushTransformations;
+begin
+  BeginChangesSchedule;
+  try
+    FinishTransformationChanges;
+  finally
+    EndChangesSchedule;
+  end;
+end;
+
 procedure TCastleSceneCore.LocalRender(const Params: TRenderParams);
 
   { Call FinishTransformationChanges that will make sure all transformation
@@ -8502,7 +8525,7 @@ procedure TCastleSceneCore.LocalRender(const Params: TRenderParams);
 
         GeometryChangedForSnapshot([gcActiveShapesChanged], nil, True);
 
-        InternalIncShapesHash; // TShapeTreeLOD returns now different things
+        InternalIncShapesHash(True); // TraverseAllLods still returns the same things
       end;
     end;
 
@@ -8554,12 +8577,23 @@ procedure TCastleSceneCore.LocalRender(const Params: TRenderParams);
 begin
   inherited;
   BeforeRenderingUpdateTransformations;
-  UpdateLods;
-  RenderingCameraChanged(Params.RenderingCamera);
+  { A resource pass must not change the shared scene's active LOD or emit
+    camera events. Otherwise its artificial orthographic view and the live
+    camera flip the same LOD every frame, invalidating geometry snapshots. }
+  if not ResourceWarmupActive then
+  begin
+    UpdateLods;
+    RenderingCameraChanged(Params.RenderingCamera);
+  end;
 end;
 
-procedure TCastleSceneCore.InternalIncShapesHash;
+procedure TCastleSceneCore.InternalIncShapesHash(const CameraLodSelectionOnly: Boolean);
 begin
+  if not CameraLodSelectionOnly then
+    if FAllLodShapesHash = High(FAllLodShapesHash) then
+      FAllLodShapesHash := 1
+    else
+      Inc(FAllLodShapesHash);
   // WritelnLog('Scene %s shapes hash changed to %d', [Name, FShapesHash]);
   if FShapesHash = High(FShapesHash) then
   begin

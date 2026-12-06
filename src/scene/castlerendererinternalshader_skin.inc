@@ -95,7 +95,8 @@ begin
   if Enabled and (JointTextureUnit = -1) then
   begin
     // WritelnLog('Passing to shader castle_JointMatrix with count %d', [JointMatrix.Count]);
-    AProgram.SetUniform('castle_JointMatrix', JointMatrix);
+    AProgram.SetUniform('castle_JointMatrix',
+      TMatrix4List(ResolveInstanceValue(AProgram.InstanceValues, JointMatrix)));
   end;
 end;
 

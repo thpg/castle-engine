@@ -369,22 +369,29 @@ begin
       if Material is TMaterialNode then // also checks Material <> nil
       begin
         MatPhong := TMaterialNode(Material);
-        EmissiveTextureEnable(
-          MatPhong.EmissiveTexture,
-          MappingToIndex(MatPhong.EmissiveTextureMapping));
-        AmbientTextureEnable(
-          MatPhong.AmbientTexture,
-          MappingToIndex(MatPhong.AmbientTextureMapping));
-        SpecularTextureEnable(
-          MatPhong.SpecularTexture,
-          MappingToIndex(MatPhong.SpecularTextureMapping));
-        ShininessTextureEnable(
-          MatPhong.ShininessTexture,
-          MappingToIndex(MatPhong.ShininessTextureMapping));
-        OcclusionTextureEnable(
-          MatPhong.OcclusionTexture,
-          MappingToIndex(MatPhong.OcclusionTextureMapping),
-          MatPhong.OcclusionStrength);
+        { Resolve only present roles. Even an absent texture used to scan
+          MultiTextureCoordinate mappings on every shape and render pass. }
+        if MatPhong.EmissiveTexture <> nil then
+          EmissiveTextureEnable(
+            MatPhong.EmissiveTexture,
+            MappingToIndex(MatPhong.EmissiveTextureMapping));
+        if MatPhong.AmbientTexture <> nil then
+          AmbientTextureEnable(
+            MatPhong.AmbientTexture,
+            MappingToIndex(MatPhong.AmbientTextureMapping));
+        if MatPhong.SpecularTexture <> nil then
+          SpecularTextureEnable(
+            MatPhong.SpecularTexture,
+            MappingToIndex(MatPhong.SpecularTextureMapping));
+        if MatPhong.ShininessTexture <> nil then
+          ShininessTextureEnable(
+            MatPhong.ShininessTexture,
+            MappingToIndex(MatPhong.ShininessTextureMapping));
+        if MatPhong.OcclusionTexture <> nil then
+          OcclusionTextureEnable(
+            MatPhong.OcclusionTexture,
+            MappingToIndex(MatPhong.OcclusionTextureMapping),
+            MatPhong.OcclusionStrength);
         // These textures will be rendered using the MainTexture mechanism, but they still need tex coords
         if MatPhong.DiffuseTexture <> nil then
           RequireTexCoord(MappingToIndex(MatPhong.DiffuseTextureMapping));
@@ -392,16 +399,19 @@ begin
       if Material is TPhysicalMaterialNode then // also checks Material <> nil
       begin
         MatPhysical := TPhysicalMaterialNode(Material);
-        EmissiveTextureEnable(
-          MatPhysical.EmissiveTexture,
-          MappingToIndex(MatPhysical.EmissiveTextureMapping));
-        MetallicRoughnessTextureEnable(
-          MatPhysical.MetallicRoughnessTexture,
-          MappingToIndex(MatPhysical.MetallicRoughnessTextureMapping));
-        OcclusionTextureEnable(
-          MatPhysical.OcclusionTexture,
-          MappingToIndex(MatPhysical.OcclusionTextureMapping),
-          MatPhysical.OcclusionStrength);
+        if MatPhysical.EmissiveTexture <> nil then
+          EmissiveTextureEnable(
+            MatPhysical.EmissiveTexture,
+            MappingToIndex(MatPhysical.EmissiveTextureMapping));
+        if MatPhysical.MetallicRoughnessTexture <> nil then
+          MetallicRoughnessTextureEnable(
+            MatPhysical.MetallicRoughnessTexture,
+            MappingToIndex(MatPhysical.MetallicRoughnessTextureMapping));
+        if MatPhysical.OcclusionTexture <> nil then
+          OcclusionTextureEnable(
+            MatPhysical.OcclusionTexture,
+            MappingToIndex(MatPhysical.OcclusionTextureMapping),
+            MatPhysical.OcclusionStrength);
         // These textures will be rendered using the MainTexture mechanism, but they still need tex coords
         if MatPhysical.BaseTexture <> nil then
           RequireTexCoord(MappingToIndex(MatPhysical.BaseTextureMapping));

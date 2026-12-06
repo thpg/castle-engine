@@ -227,7 +227,7 @@ type
       const OnlyVisible: boolean;
       const OnlyCollidable: boolean); virtual;
     procedure TraverseFixedLodCore(const Func: TShapeTraverseFunc;
-      const OnlyVisible, OnlyCollidable: Boolean);
+      const OnlyVisible, OnlyCollidable: Boolean; const AllLevels:Boolean=False);
 
     { Apply transformation change to this tree.
       This is called from @link(FastTransformUpdate).
@@ -263,6 +263,10 @@ type
       to any scene). }
     property ParentScene: TX3DEventsEngine read FParentScene write FParentScene;
 
+    { Parent of this scene-graph occurrence, unlike TX3DNode parents which
+      are ambiguous for USE-shared models. Borrowed until the tree changes. }
+    property ParentShapeTree: TShapeTree read FParent;
+
     { Traverse shapes inside. There are a few alternative ways to do this:
 
       - Use this method, and have a callback called for each TShape.
@@ -292,6 +296,10 @@ type
       Owned by this tree; invalidated by InternalFixedLodSnapshotRevision. }
     function TraverseFixedLodList(const OnlyVisible: Boolean = False;
       const OnlyCollidable: Boolean = False): TShapeList;
+    { Resource preparation visits every LOD without changing its active level.
+      Switch and visibility selection remain authoritative. }
+    procedure TraverseAllLods(const Func:TShapeTraverseFunc;
+      const OnlyVisible:Boolean=True;const OnlyCollidable:Boolean=False);
 
     { How many shapes would be enumerated by @link(Traverse). }
     function ShapesCount(const OnlyActive: boolean;
@@ -1553,7 +1561,7 @@ begin
 end;
 
 procedure TShapeTree.TraverseFixedLodCore(const Func: TShapeTraverseFunc;
-  const OnlyVisible, OnlyCollidable: Boolean);
+  const OnlyVisible, OnlyCollidable: Boolean; const AllLevels:Boolean);
 var
   Group: TShapeTreeGroup;
   I, ChildIndexBegin, ChildIndexEnd: Integer;
@@ -1569,12 +1577,18 @@ begin
       its current child instead of accidentally including inactive branches. }
     Group.TraverseGroupLimitChildren(not (Group is TShapeTreeLOD),
       OnlyVisible, OnlyCollidable, ChildIndexBegin, ChildIndexEnd);
-    if (Group is TShapeTreeLOD) and (ChildIndexEnd >= ChildIndexBegin) then
+    if not AllLevels and (Group is TShapeTreeLOD) and (ChildIndexEnd >= ChildIndexBegin) then
       ChildIndexEnd := ChildIndexBegin;
     for I := ChildIndexBegin to ChildIndexEnd do
-      Group.Children[I].TraverseFixedLodCore(Func, OnlyVisible, OnlyCollidable);
+      Group.Children[I].TraverseFixedLodCore(Func, OnlyVisible, OnlyCollidable,AllLevels);
   end else
     TraverseCore(Func, True, OnlyVisible, OnlyCollidable);
+end;
+
+procedure TShapeTree.TraverseAllLods(const Func:TShapeTraverseFunc;
+  const OnlyVisible,OnlyCollidable:Boolean);
+begin
+  TraverseFixedLodCore(Func,OnlyVisible,OnlyCollidable,True);
 end;
 
 function TShapeTree.TraverseFixedLodList(const OnlyVisible, OnlyCollidable: Boolean): TShapeList;

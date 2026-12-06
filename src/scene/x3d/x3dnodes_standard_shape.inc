@@ -75,6 +75,9 @@
     function DirectEnumerateActive(Func: TEnumerateChildrenFunction): Pointer; override;
   public
     InternalWasVisibleFrameId: TFrameId;
+    { Optional colour-pass distance budget, in scene units. Zero is unlimited.
+      This is runtime rendering policy, not geometry or a shader variant. }
+    InternalRenderDistance: Single;
 
     constructor Create(const AX3DName: string = ''; const ABaseUrl: String = ''); override;
     procedure BeforeTraverse(StateStack: TX3DGraphTraverseStateStack); override;

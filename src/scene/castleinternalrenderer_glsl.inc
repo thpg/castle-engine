@@ -50,6 +50,7 @@ function TX3DGLSLProgram.SetupUniforms(var BoundTextureUnits: Cardinal): boolean
     function BindSingleTexture(TextureNode: TX3DNode): Integer;
     begin
       Result := -1;
+      TextureNode := TX3DNode(ResolveInstanceValue(InstanceValues, TextureNode));
       if (TextureNode <> nil) and
          (TextureNode is TAbstractTextureNode) then
       begin
@@ -74,6 +75,7 @@ function TX3DGLSLProgram.SetupUniforms(var BoundTextureUnits: Cardinal): boolean
     AUniformMissing: TUniformMissing;
   begin
     AUniformMissing := UniformMissingFromNode(TextureField.ParentNode as TX3DNode);
+    TextureField := TX3DField(ResolveInstanceValue(InstanceValues, TextureField));
 
     if TextureField is TSFNode then
     begin

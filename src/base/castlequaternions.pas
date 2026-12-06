@@ -207,14 +207,15 @@ procedure TQuaternion.ToAxisAngle(out Axis: TVector3;
     Data.Real = Cos(AngleRad / 2)
 }
 var
-  HalfAngle, SinHalfAngle: Single;
+  SinHalfAngle: Single;
 begin
-  { Use Clamped to secure against cosinus being slightly outside [-1,1], like in SLerp. }
-  HalfAngle := ArcCos(Clamped(Data.Real, -1, 1));
-
-  SinHalfAngle := Sin(HalfAngle);
-  AngleRad := HalfAngle * 2;
-  if IsZero(SinHalfAngle) then
+  { acos(w) loses small rotations when Single rounds w to 1 while xyz is
+    still nonzero. This matters for glTF bind joints and runtime skinning.
+    atan2 also accepts the small normalization error of imported quaternions;
+    the vector length yields an actually normalized axis in that case. }
+  SinHalfAngle := Data.Vector.Length;
+  AngleRad := 2 * ArcTan2(SinHalfAngle, Data.Real);
+  if SinHalfAngle = 0 then
   begin
     { Then Data.Vector must be zero also... How could this happen?
       SinHalfAngle = 0 means that HalfAngle = Pi * K (e.g. 0).

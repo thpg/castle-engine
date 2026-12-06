@@ -24,7 +24,8 @@ uses Classes, Generics.Collections, Math,
   CastleVectors, CastleGLShaders, CastleColors,
   X3DTime, X3DFields, X3DNodes, CastleUtils, CastleBoxes,
   CastleRendererInternalTextureEnv, CastleStringUtils, CastleRenderOptions,
-  CastleShapes, CastleRectangles, CastleTransform, CastleInternalGeometryArrays;
+  CastleShapes, CastleRectangles, CastleTransform, CastleInternalGeometryArrays,
+  CastleRenderInstance, CastleInstanceParameters;
 
 {$define read_interface}
 
@@ -32,6 +33,7 @@ type
   TShader = class;
   TShaderSource = class;
   TX3DShaderProgram = class;
+  TFindResidentShaderProgram = function(const Key: String): TX3DShaderProgram of object;
 
   TTextureType = (tt2D, ttCubeMap, tt3D, ttShader);
 
@@ -113,8 +115,12 @@ type
   end;
   TSharedEffectBindings = class
     Items: array of TSharedEffectBinding;
+    TextureIndices: array of Integer;
     LastValuesSerial: Int64;
     LastFrame, LastMutation: QWord;
+    LastPacketRevision:QWord;
+    LastPacketEffect:PtrUInt;
+    LastPacketCompleteValues:Boolean;
     HasTextures, HasAliasedValues: Boolean;
   end;
 
@@ -181,6 +187,12 @@ type
     { Depth variants only observe uniforms that survived shader linking. }
     ActiveUniformsOnly: Boolean;
     CachedDeformation: Boolean;
+    CachedDeformationReady: Boolean;
+    CachedDeformationFused: Boolean;
+    { True only for successfully rewritten opt-in instance-table programs. }
+    InstanceBatchProgram: Boolean;
+    { Borrowed for one draw; the collector owns the immutable packet. }
+    InstanceValues: ICastleRenderInstance;
     constructor Create;
     destructor Destroy; override;
 
@@ -195,6 +207,7 @@ type
       @groupBegin }
     procedure BindUniforms(const Node: TX3DNode; const EnableDisable: boolean); overload;
     procedure BindUniforms(const Nodes: TX3DNodeList; const EnableDisable: boolean); overload;
+    function HasBorrowedNodeBindings: Boolean;
     { @groupEnd }
   end;
 
@@ -327,6 +340,7 @@ type
     Source: TShaderSource;
     PlugIdentifiers: Cardinal;
     LightShaders: TLightShaders;
+    LightShaderPool: TLightShaders;
     TextureShaders: TTextureCoordinateShaderList;
     ShadowMapShaders: TShadowMapShaderList;
     FCodeHash: TShaderCodeHash;
@@ -351,8 +365,10 @@ type
     FPhongShading: boolean;
     FLightingModel: TLightingModel;
     FAlphaTest: Boolean;
-    FDepthOnly: Boolean;
+    FDepthOnly,FVarianceShadowMap: Boolean;
     FCacheDeformation, FCacheDeformationTangents: Boolean;
+    FCacheDeformationReady: Boolean;
+    FCacheDeformationFused: Boolean;
     UsesShadowMaps: Boolean;
 
     { We have to optimize the most often case of TShader usage,
@@ -430,7 +446,25 @@ type
     { Material parameters for current shape.
       Must be set before EnableLight, and be constant later. }
     Material: TMaterialInfo;
+    { Nonempty key opts into strict instance-table shader generation. The key
+      must identify the complete alias/type/offset layout, never actor values. }
+    InstanceBindings: TInstanceParameterBindings;
+    InstanceBindingKey: String;
+    OptionalRigidInstance: Boolean;
+    InstanceDirectionalLights:TInstanceDirectionalLights;
 
+    { Final-source identity for opaque, non-skinned native depth programs.
+      Their provisional CodeHash also includes discarded fragment effects.
+      The renderer owns ReusedResidentProgram; this shader never frees it. }
+    ResidentSourceKey: String;
+    ReusedResidentProgram: TX3DShaderProgram;
+
+    { Only these programs may outlive the last originating scene. Non-shared
+      effects keep event/texture field bindings to that particular node. }
+    function ProgramIndependentOfNodes: Boolean;
+    function InstanceLightIndex(const Light:TLightShader):Integer;
+
+  public
     { Uniforms that will be set on this shader every frame (not just once after linking). }
     DynamicUniforms: TDynamicUniformList;
 
@@ -524,7 +558,7 @@ type
     { Add fragment and vertex shader code, link.
       @raises EGLSLError In case of troubles with linking. }
     procedure LinkProgram(AProgram: TX3DShaderProgram;
-      const ShapeNiceName: String);
+      const ShapeNiceName: String; const FindResident: TFindResidentShaderProgram = nil);
 
     { Add a fallback vertex + fragment shader code and link.
       Use this when normal LinkProgram failed, but you want to have
@@ -666,7 +700,10 @@ type
     { Is alpha testing enabled by EnableAlphaTest. }
     property AlphaTest: Boolean read FAlphaTest;
     property DepthOnly: Boolean read FDepthOnly write FDepthOnly;
+    property VarianceShadowMap:Boolean read FVarianceShadowMap write FVarianceShadowMap;
     property CacheDeformation: Boolean read FCacheDeformation write FCacheDeformation;
+    property CacheDeformationReady:Boolean read FCacheDeformationReady write FCacheDeformationReady;
+    property CacheDeformationFused:Boolean read FCacheDeformationFused write FCacheDeformationFused;
     property CacheDeformationTangents: Boolean read FCacheDeformationTangents write FCacheDeformationTangents;
 
     { Enable doing skinned animation on GPU.
@@ -704,7 +741,15 @@ var
   UseCachedRiderMeshes: Boolean = True;
   { A ray-query consumer needs the exact posed buffer from a camera pass. }
   RequireDeformedMeshBuffers: Boolean = False;
+  { Persistent consumers of CPU-readable posed meshes (e.g. ray-query BVH).
+    Owned on the scene thread: acquire for the requested mode, release on
+    disable/destruction, not on GL context loss. Animation checks this BEFORE
+    render-pass flags are temporarily set. Multiple viewports may coexist. }
+  CpuAnimationPoseConsumers: Integer = 0;
   UseDelayedRiderMeshes: Boolean = False;
+  { Active only inside a viewport whose native consumer accepts a leased
+    range in the shared object-space position/normal/tangent buffer. }
+  ExportInstancePoseRanges: Boolean = False;
   UseSharedUniformArrayCache: Boolean = True;
   UseSharedEffectBindings: Boolean = True;
   UseSharedEffectRevisionCache: Boolean = True;
@@ -718,6 +763,13 @@ var
     MeshShaderSeconds, MeshTextureSeconds: Double;
   NativeSkinUniformSeconds, LightUniformSeconds, OtherUniformSeconds,
     SharedUploadSeconds: Double;
+  { Explicit profiling only. These delimit work outside RenderShape, including
+    driver waits during resource preparation; they are wall times, not GPU work. }
+  CollectShapesSeconds, CollectedSortSeconds, InstanceBuildSeconds,
+    InstancePrepareSeconds, ShapePassBeginSeconds, ShapeDrawLoopSeconds,
+    ShapePassCleanupSeconds: Double;
+  CollectedFilterSeconds, ShapeRenderEventsSeconds, ShapePassPrefixSeconds: Double;
+  InstancePrepareCalls: QWord;
 
 {$undef read_interface}
 
@@ -1268,6 +1320,11 @@ begin
   end;
 end;
 
+function TX3DShaderProgram.HasBorrowedNodeBindings: Boolean;
+begin
+  Result := (EventsObserved.Count <> 0) or (UniformsTextures.Count <> 0);
+end;
+
 procedure TX3DShaderProgram.BindUniforms(const Node: TX3DNode;
   const EnableDisable: boolean);
 var
@@ -1345,7 +1402,8 @@ end;
 procedure TX3DShaderProgram.ApplySharedEffectCached(const Node:TEffectNode;
   const SkipDeformationValues:Boolean);
 var Layout,Other:TSharedEffectBindings;I,J,K,L,N:Integer;Field:TX3DField;U:TGLSLUniform;
-  SkipValues:Boolean;
+  SkipValues,SameSource,CompletePacketValues:Boolean;PacketRevision:QWord;
+  SourceField:TX3DField;
   Started: TTimerResult;
 begin
   { The opt-in key fingerprints immutable source and field declarations.
@@ -1382,26 +1440,60 @@ begin
                 Layout.HasAliasedValues:=True;Other.HasAliasedValues:=True;Break;
               end;
           end;
-        end else Layout.HasTextures:=True;
+        end else begin
+          Layout.HasTextures:=True;
+          SetLength(Layout.TextureIndices,Length(Layout.TextureIndices)+1);
+          Layout.TextureIndices[High(Layout.TextureIndices)]:=N;
+        end;
         Inc(N);
       end;
       SetLength(Layout.Items,N);
       SharedEffectLayouts.AddObject(Node.InternalSharedCodeKey,Layout);
     except Layout.Free;raise end;
   end;
-  SkipValues:=SkipDeformationValues or (UseSharedEffectRevisionCache and Node.InternalSharedRevisionCache and
-    (Layout.LastValuesSerial=Node.InternalSharedValuesSerial) and
-    (Layout.LastFrame=TFramesPerSecond.FrameId) and
+  PacketRevision:=0;
+  if InstanceValues<>nil then PacketRevision:=InstanceValues.UniformRevision;
+  if InstanceValues=nil then SameSource:=Layout.LastPacketRevision=0
+  else SameSource:=(PacketRevision<>0)and(Layout.LastPacketRevision=PacketRevision)and
+    (Layout.LastPacketEffect=PtrUInt(Node));
+  { An immutable packet owns all numerical inputs. Unrelated writes to its
+    shared evaluator, or a later frame drawing the retained packet, do not
+    change those values. Keep the invalidation/alias guards for fallback
+    uploads and effects that share uniform names with another layout. }
+  if InstanceValues=nil then
+    SameSource:=SameSource and(Layout.LastValuesSerial=Node.InternalSharedValuesSerial)and
+      (Layout.LastFrame=TFramesPerSecond.FrameId)
+  else SameSource:=SameSource and(Layout.LastValuesSerial>=0)and
+    (Layout.LastPacketCompleteValues or
+      ((Layout.LastValuesSerial=Node.InternalSharedValuesSerial)and
+       (Layout.LastFrame=TFramesPerSecond.FrameId)));
+  SkipValues:=SkipDeformationValues or (SameSource and
+    UseSharedEffectRevisionCache and Node.InternalSharedRevisionCache and
     (not Layout.HasAliasedValues or (Layout.LastMutation=SharedValuesMutation)));
-  if SkipValues and not Layout.HasTextures then Exit;
+  if SkipValues then begin
+    for I:=0 to High(Layout.TextureIndices)do begin
+      if ProfileSharedEffects then Inc(SharedEffectFields);
+      Field:=Node.InterfaceDeclarations[Layout.Items[Layout.TextureIndices[I]].DeclarationIndex].Field;
+      if SharedUniformsTextures.IndexOf(Field)<0 then SharedUniformsTextures.Add(Field);
+    end;
+    Exit;
+  end;
+  CompletePacketValues:=(InstanceValues<>nil)and(PacketRevision<>0);
   for I:=0 to High(Layout.Items)do begin
-    if SkipValues and (Layout.Items[I].CachedValue<>nil) then Continue;
     if ProfileSharedEffects then Inc(SharedEffectFields);
     Field:=Node.InterfaceDeclarations[Layout.Items[I].DeclarationIndex].Field;
+    { Keep original texture fields: binding resolves them once. Numerical
+      copies participate in the normal value cache, including the transition
+      back to a non-instanced draw sharing this linked program. }
     if Layout.Items[I].CachedValue=nil then begin
       if SharedUniformsTextures.IndexOf(Field)<0 then SharedUniformsTextures.Add(Field);
       Continue;
     end;
+    SourceField:=Field;
+    Field:=TX3DField(ResolveInstanceValue(InstanceValues,Field));
+    { The engine also accepts sparse instance packets. An unbound field is
+      still mutable scene state, so that effect keeps the source/frame guard. }
+    if Field=SourceField then CompletePacketValues:=False;
     if Layout.Items[I].Initialized then begin
       if UseSharedUniformArrayCache then begin
         if SharedUniformValuesEqual(Layout.Items[I].CachedValue,Field)then Continue;
@@ -1417,7 +1509,14 @@ begin
     Layout.Items[I].Initialized:=True;
   end;
   if SkipDeformationValues then Exit;
-  Layout.LastValuesSerial:=Node.InternalSharedValuesSerial;
+  { A numeric generation never retains a packet/asset and never aliases
+    actors with equal local pose revisions or a reused packet address.
+    The source effect distinguishes different values sharing one shader. }
+  Layout.LastPacketRevision:=PacketRevision;
+  Layout.LastPacketEffect:=PtrUInt(Node);
+  Layout.LastPacketCompleteValues:=CompletePacketValues;
+  if(InstanceValues<>nil)and(PacketRevision=0)then Layout.LastValuesSerial:=-1
+  else Layout.LastValuesSerial:=Node.InternalSharedValuesSerial;
   Layout.LastFrame:=TFramesPerSecond.FrameId;
   Layout.LastMutation:=SharedValuesMutation;
 end;
@@ -1472,6 +1571,7 @@ begin
       if SharedUniformsTextures.IndexOf(Field) < 0 then SharedUniformsTextures.Add(Field);
       Continue;
     end;
+    Field := TX3DField(ResolveInstanceValue(InstanceValues, Field));
     Index := SharedUniformValues.IndexOf(Key);
     if Index >= 0 then
     begin
@@ -1583,7 +1683,8 @@ constructor TShader.Create;
 begin
   inherited;
   Source := TShaderSource.Create;
-  LightShaders := TLightShaders.Create;
+  LightShaders := TLightShaders.Create(false);
+  LightShaderPool := TLightShaders.Create(true);
   TextureShaders := TTextureCoordinateShaderList.Create;
   ShadowMapShaders := TShadowMapShaderList.Create;
   UniformsNodes := TX3DNodeList.Create(false);
@@ -1597,6 +1698,7 @@ destructor TShader.Destroy;
 begin
   FreeAndNil(UniformsNodes);
   FreeAndNil(LightShaders);
+  FreeAndNil(LightShaderPool);
   FreeAndNil(TextureShaders);
   FreeAndNil(ShadowMapShaders);
   FreeAndNil(Source);
@@ -1608,7 +1710,14 @@ end;
 procedure TShader.Clear;
 var
   ShaderType: TShaderType;
+  LightShader: TLightShader;
 begin
+  ResidentSourceKey := '';
+  ReusedResidentProgram := nil;
+  InstanceBindings := nil;
+  InstanceBindingKey := '';
+  OptionalRigidInstance := False;
+  InstanceDirectionalLights:=nil;
   for ShaderType := Low(TShaderType) to High(TShaderType) do
     Source[ShaderType].Clear;
 
@@ -1624,6 +1733,8 @@ begin
   FragmentEnd := '';
   FShadowSampling := Low(TShadowSampling);
   PlugIdentifiers := 0;
+  for LightShader in LightShaders do
+    LightShader.Reset;
   LightShaders.Count := 0;
   TextureShaders.Count := 0;
   ShadowMapShaders.Count := 0;
@@ -1661,8 +1772,10 @@ begin
   MultiTextureColor := White;
   SkinJointTextureUnit := -1;
   FAlphaTest := false;
-  FDepthOnly := false;
+  FDepthOnly := false;FVarianceShadowMap:=False;
   FCacheDeformation := false;
+  FCacheDeformationReady := false;
+  FCacheDeformationFused := false;
   FCacheDeformationTangents := false;
   UsesShadowMaps := false;
 end;
@@ -1961,7 +2074,7 @@ begin
 end;
 
 procedure TShader.LinkProgram(AProgram: TX3DShaderProgram;
-  const ShapeNiceName: String);
+  const ShapeNiceName: String; const FindResident: TFindResidentShaderProgram);
 var
   TextureApply, TextureColorDeclare, TextureCoordInitialize, TextureCoordMatrix,
     TextureAttributeDeclare, TextureVaryingDeclareVertex,
@@ -2204,6 +2317,8 @@ const
     PlugDirectly(Source[stFragment], 0, '/* PLUG: ' + TextureApplyPoint,
       TextureColorDeclare + TextureApply, false);
 
+    if FVarianceShadowMap then
+      FragmentEnd:=FragmentEnd+'gl_FragColor=vec4(gl_FragCoord.z,gl_FragCoord.z*gl_FragCoord.z,0.0,1.0);'+NL;
     PlugDirectly(Source[stFragment], 0, '/* PLUG: fragment_end', FragmentEnd, false);
 
     UniformsDeclare := '';
@@ -2216,6 +2331,7 @@ const
       PlugDirectly(Source[stFragment], 0, '/* PLUG-DECLARATIONS */',
         TextureVaryingDeclareFragment + NL +
         TextureUniformsDeclare + NL +
+        Iff(FAlphaTest, 'uniform float castle_AlphaCutoff;' + NL, '') +
         Iff(UsesShadowMaps, DeclareShadowFunctions, ''),
         false) and
       PlugDirectly(Source[stVertex], 0, '/* PLUG-DECLARATIONS */',
@@ -2446,16 +2562,188 @@ var
         '/* CASTLE-COMMON-CODE */', {$I common.fs.inc}, [rfReplaceAll]);
   end;
 
+  procedure PrepareInstanceBatch;
+  var
+    Builtins: TInstanceParameterBindings;
+    Stage: TShaderType;
+    Part, I, P, LineEnd, InsertAt, StageIndex, BindingIndex, NativePaletteCount: Integer;
+    LightIndex,BuiltinIndex:Integer;
+    Light:TLightShader;
+    LightPrefix:String;
+    Rewritten, ParameterRewritten, RewriteError, Common, Prefix, InstanceSource: String;
+
+    procedure AddBuiltin(Index: Integer; const Name: String;
+      Kind: TInstanceParameterKind; Offset: Integer);
+    begin
+      Builtins[Index].Name:=Name;
+      Builtins[Index].Entry.Name:=Name;
+      Builtins[Index].Entry.Kind:=Kind;
+      Builtins[Index].Entry.ElementCount:=1;
+      Builtins[Index].Entry.Vec4Offset:=Offset;
+    end;
+
+    function PrefixCode(const Code, Declarations: String): String;
+    var PosLine, EndLine: Integer; TextLine: String;
+    begin
+      { Preserve leading #version/#extension, including generated compatibility
+        headers. Other directives may safely follow these declarations. }
+      PosLine:=1; InsertAt:=1;
+      while PosLine<=Length(Code) do begin
+        EndLine:=PosLine;
+        while (EndLine<=Length(Code)) and not(Code[EndLine] in [#10,#13]) do Inc(EndLine);
+        TextLine:=Trim(Copy(Code,PosLine,EndLine-PosLine));
+        if (Pos('#version',TextLine)=1) or (Pos('#extension',TextLine)=1) then begin
+          while (EndLine<=Length(Code)) and (Code[EndLine] in [#10,#13]) do Inc(EndLine);
+          InsertAt:=EndLine;
+        end else if (TextLine<>'') and (TextLine[1]<>'#') and
+          (Pos('//',TextLine)<>1) and (Pos('/*',TextLine)<>1) then Break;
+        if EndLine=PosLine then Inc(EndLine);
+        PosLine:=EndLine;
+        while (PosLine<=Length(Code)) and (Code[PosLine] in [#10,#13]) do Inc(PosLine);
+      end;
+      Result:=Code; Insert(Declarations,Result,InsertAt);
+    end;
+
+  begin
+    if InstanceBindingKey='' then Exit;
+    {$ifdef OpenGLES}
+    raise EInstanceBatchUnsupported.Create('Instance batch currently requires desktop GL');
+    {$endif}
+    if (SelectedNode<>nil) or (Source[stGeometry].Count<>0) or
+      (Source[stVertex].Count=0) or (Source[stFragment].Count=0) then
+      raise EInstanceBatchUnsupported.Create('Custom/geometry/missing-stage instance shader');
+    { Native skin declarations use the uniform capacity macro, which may be
+      absent in this source part (and in the inactive texture branch). Only
+      this engine-generated declaration may use the actual bound palette span.
+      Arbitrary shader arrays still pass through the strict rewriter below. }
+    NativePaletteCount:=0;
+    for BindingIndex:=0 to High(InstanceBindings)do
+      if InstanceBindings[BindingIndex].Name='castle_JointMatrix'then begin
+        if not(InstanceBindings[BindingIndex].Entry.Source is TMatrix4List)or
+          (InstanceBindings[BindingIndex].Entry.Kind<>ipMat4)or
+          not InstanceBindings[BindingIndex].Entry.IsArray or
+          (InstanceBindings[BindingIndex].Entry.ElementCount<=0)or
+          (InstanceBindings[BindingIndex].Entry.ElementCount<>
+            TMatrix4List(InstanceBindings[BindingIndex].Entry.Source).Count)then
+          raise EInstanceBatchUnsupported.Create('Invalid native joint palette binding');
+        NativePaletteCount:=InstanceBindings[BindingIndex].Entry.ElementCount;
+      end;
+    SetLength(Builtins,7);
+    AddBuiltin(0,'castle_ModelMatrix',ipMat4,0);
+    AddBuiltin(1,'castle_ModelViewMatrix',ipMat4,4);
+    AddBuiltin(2,'castle_NormalMatrix',ipMat3,8);
+    AddBuiltin(3,'castle_MaterialBaseAlpha',ipVec4,11);
+    AddBuiltin(4,'castle_MaterialEmissive',ipVec3,12);
+    AddBuiltin(5,'castle_MaterialMetallic',ipFloat,13);
+    AddBuiltin(6,'castle_MaterialRoughness',ipFloat,14);
+    for Light in LightShaders do begin
+      LightIndex:=InstanceLightIndex(Light);
+      if LightIndex<0 then Continue;
+      BuiltinIndex:=Length(Builtins);SetLength(Builtins,BuiltinIndex+3);
+      LightPrefix:='castle_LightSource'+IntToStr(Light.Number);
+      AddBuiltin(BuiltinIndex,LightPrefix+'Position',ipVec3,
+        InstanceDrawBaseRows+LightIndex*InstanceDirectionalLightRows);
+      AddBuiltin(BuiltinIndex+1,LightPrefix+'Color',ipVec3,
+        InstanceDrawBaseRows+LightIndex*InstanceDirectionalLightRows+1);
+      AddBuiltin(BuiltinIndex+2,LightPrefix+'AmbientColor',ipVec3,
+        InstanceDrawBaseRows+LightIndex*InstanceDirectionalLightRows+2);
+    end;
+    for StageIndex:=0 to 1 do begin
+      if StageIndex=0 then Stage:=stVertex else Stage:=stFragment;
+      for Part:=0 to Source[Stage].Count-1 do begin
+        Prefix:='castle_ib_'+IntToStr(Ord(Stage))+'_'+IntToStr(Part)+'_';
+        if Stage=stVertex then I:=Ord(issVertex) else I:=Ord(issFragment);
+        InstanceSource:=Source[Stage][Part];
+        if NativePaletteCount>0 then
+          InstanceSource:=StringReplace(InstanceSource,
+            'uniform mat4 castle_JointMatrix[CASTLE_MAX_SKIN_JOINTS];',
+            'uniform mat4 castle_JointMatrix['+IntToStr(NativePaletteCount)+'];',[rfReplaceAll]);
+        if not RewriteInstanceParameters(Builtins,InstanceSource,
+          TInstanceShaderStage(I),Rewritten,RewriteError,False,Prefix+'draw_',
+          'castle_InstanceDrawBase') then
+          raise EInstanceBatchUnsupported.Create('Instance builtins: '+RewriteError);
+        if not RewriteInstanceParameters(InstanceBindings,Rewritten,
+          TInstanceShaderStage(I),ParameterRewritten,RewriteError,False,Prefix+'params_',
+          'castle_InstanceBase','castle_InstanceBindingBase') then
+          raise EInstanceBatchUnsupported.Create('Instance effect: '+RewriteError);
+        Rewritten:=ParameterRewritten;
+        if(Stage=stVertex)and FCacheDeformation then begin
+          Rewritten:=StringReplace(Rewritten,'uniform int castle_DeformationMode;','',[rfReplaceAll]);
+          Rewritten:=StringReplace(Rewritten,'attribute vec4 castle_Tangent;','',[rfReplaceAll]);
+          Rewritten:=StringReplace(Rewritten,'castle_Tangent','castle_InstanceTangent()',[rfReplaceAll]);
+        end;
+        Common:='uniform sampler2D castle_InstanceData;'+NL+
+          'uniform samplerBuffer castle_InstanceDraws;'+NL;
+        if Stage=stVertex then Common:=Common+'flat out int castle_InstanceId;'+NL
+        else Common:=Common+'flat in int castle_InstanceId;'+NL;
+        if Part=0 then Common:=Common+
+          'vec4 castle_InstanceDraw() { return texelFetch(castle_InstanceDraws,castle_InstanceId); }'+NL+
+          'int castle_InstanceBase() { return int(castle_InstanceDraw().x); }'+NL+
+          'int castle_InstanceDrawBase() { return int(castle_InstanceDraw().y); }'+NL+
+          'int castle_InstanceBindingBase() { return int(castle_InstanceDraw().w); }'+NL
+        else Common:=Common+'int castle_InstanceBase();'+NL+'int castle_InstanceDrawBase();'+NL+
+          'int castle_InstanceBindingBase();'+NL;
+        if(Stage=stVertex)and FCacheDeformation then begin
+          if FCacheDeformationReady then
+            Common:=Common+'const int castle_DeformationMode=2;'+NL
+          else Common:=Common+'uniform int castle_DeformationMode;'+NL+
+            'attribute vec4 castle_Tangent;'+NL;
+          Common:=Common+'uniform samplerBuffer castle_InstancePose;'+NL+
+            'vec4 castle_InstanceTangent();'+NL+
+            'void castle_LoadInstancePose(out vec4 p,out vec3 n);'+NL;
+          if Part=0 then begin
+            Common:=Common+
+              'vec4 castle_PoseVector(int k){int b=(int(castle_InstanceDraw().z)+gl_VertexID)*3;return texelFetch(castle_InstancePose,b+k);}'+NL+
+              'void castle_LoadInstancePose(out vec4 p,out vec3 n){p=castle_PoseVector(0);n=castle_PoseVector(1).xyz;}'+NL;
+            if FCacheDeformationReady then
+              Common:=Common+'vec4 castle_InstanceTangent(){return castle_PoseVector(2);}'+NL
+            else Common:=Common+'vec4 castle_InstanceTangent(){if(castle_DeformationMode==2)return castle_PoseVector(2);return castle_Tangent;}'+NL;
+          end;
+          if FCacheDeformationFused then begin
+            Common:=Common+'void castle_StoreInstancePose(vec4 p,vec3 n,vec4 t);'+NL;
+            if Part=0 then Common:=Common+
+              'layout(std430,binding=0) buffer CastlePoseOutput{uint castle_PoseWords[];};'+NL+
+              'uniform int castle_PoseWriteBase;uniform int castle_PoseCaptureToken;'+NL+
+              'void castle_StoreInstancePose(vec4 p,vec3 n,vec4 t){'+NL+
+              ' int k=(int(castle_InstanceDraw().z)+gl_VertexID-castle_PoseWriteBase)*12;'+NL+
+              ' if(atomicExchange(castle_PoseWords[k+7],uint(castle_PoseCaptureToken))==uint(castle_PoseCaptureToken))return;'+NL+
+              ' uvec4 a=floatBitsToUint(p),b=floatBitsToUint(t);uvec3 c=floatBitsToUint(n);'+NL+
+              ' castle_PoseWords[k]=a.x;castle_PoseWords[k+1]=a.y;castle_PoseWords[k+2]=a.z;castle_PoseWords[k+3]=a.w;'+NL+
+              ' castle_PoseWords[k+4]=c.x;castle_PoseWords[k+5]=c.y;castle_PoseWords[k+6]=c.z;'+NL+
+              ' castle_PoseWords[k+8]=b.x;castle_PoseWords[k+9]=b.y;castle_PoseWords[k+10]=b.z;castle_PoseWords[k+11]=b.w;'+NL+
+              '}'+NL;
+          end;
+        end;
+        if (Stage=stVertex) and (Part=0) then begin
+          P:=Pos('void main(void)',Rewritten);
+          if P=0 then raise EInstanceBatchUnsupported.Create('Missing generated vertex main');
+          LineEnd:=P+Length('void main(void)');
+          while (LineEnd<=Length(Rewritten)) and (Rewritten[LineEnd] in [' ',#9,#10,#13]) do Inc(LineEnd);
+          if (LineEnd>Length(Rewritten)) or (Rewritten[LineEnd]<>'{') then
+            raise EInstanceBatchUnsupported.Create('Unsupported vertex main syntax');
+          Insert(NL+'castle_InstanceId = gl_InstanceID;'+NL,Rewritten,LineEnd+1);
+        end;
+        Source[Stage][Part]:=PrefixCode(Rewritten,Common);
+      end;
+    end;
+    AProgram.ActiveUniformsOnly:=True;
+    AProgram.InstanceBatchProgram:=True;
+  end;
+
 var
   ShaderType: TShaderType;
   CacheKey, ProbePath: String;
   LoadedBinary: Boolean;
   PrepareTick, PrepareMs: QWord;
   SurfacePart: Integer;
+  SourcePart: Integer;
   {$if defined(FPC) and not defined(OpenGLES)}
   CachePart: Integer;
   {$endif}
 begin
+  ResidentSourceKey := '';
+  ReusedResidentProgram := nil;
+  AProgram.InstanceBatchProgram := False;
   EnableLightingModel; // do this early, as later EnableLights may assume it's done
   ShadowMapShaders.GenerateCode(Self);
   RequireTextureCoordinateForSurfaceTextures;
@@ -2514,6 +2802,17 @@ begin
   if FCacheDeformation and (Source[stGeometry].Count = 0) then
   begin
     Define('CASTLE_CACHE_DEFORMATION', stVertex, true);
+    if InstanceBindingKey<>'' then Define('CASTLE_INSTANCE_DEFORMATION',stVertex,true);
+    if FCacheDeformationReady then begin
+      Define('CASTLE_INSTANCE_DEFORMATION_READY',stVertex,true);
+      AProgram.CachedDeformationReady:=True;
+      AProgram.ActiveUniformsOnly:=True;
+    end;
+    if FCacheDeformationFused then begin
+      Define('CASTLE_INSTANCE_DEFORMATION_FUSED',stVertex,true);
+      AProgram.CachedDeformationFused:=True;
+      AProgram.InternalMinimumGlslVersion:=430;
+    end;
     if FCacheDeformationTangents then
       Define('CASTLE_CACHE_DEFORMATION_TANGENTS', stVertex, true);
     AProgram.CachedDeformation := True;
@@ -2536,11 +2835,14 @@ begin
     { Retain vertex/geometry deformation plugs, but no colour fragment work.
       Alpha-tested shapes, custom shaders and clip planes use the full path. }
     Source[stFragment].Clear;
-    Source[stFragment].Add('void main(void) { gl_FragColor = vec4(1.0); }');
+    if FVarianceShadowMap then
+      Source[stFragment].Add('void main(void) { gl_FragColor=vec4(gl_FragCoord.z,gl_FragCoord.z*gl_FragCoord.z,0.0,1.0); }')
+    else Source[stFragment].Add('void main(void) { gl_FragColor = vec4(1.0); }');
     Define('CASTLE_SHADOW_DEPTH', stVertex, true);
     AProgram.ActiveUniformsOnly := True;
   end;
 
+  PrepareInstanceBatch;
   try
     if (Source[stVertex].Count = 0) and
        (Source[stFragment].Count = 0) then
@@ -2548,12 +2850,41 @@ begin
 
     if FDepthOnly then AProgram.Name := 'TShader:Depth:' + ShapeNiceName
     else AProgram.Name := 'TShader:Shape:' + ShapeNiceName;
+    { Depth composition removes the colour fragment effects AFTER CodeHash
+      was calculated. A later object can therefore have a different fast
+      hash but exactly the same executable. Reuse that resident executable
+      before any binary load, source compile or link request.
+
+      Restrict this alias to native opaque depth without skin/feedback.
+      There are no active material samplers or one-time skin bindings here;
+      shared effect values are uploaded from the current shape each draw.
+      Instanced/feedback and colour programs retain their original ABI keys. }
+    if FDepthOnly and not FCacheDeformation and not FSkinShader.Enabled and
+      (InstanceBindingKey = '') and ProgramIndependentOfNodes then
+    begin
+      ResidentSourceKey := 'native-depth-source-v1:' +
+        IntToStr(Ord(InternalUpgradeGlslVersion)) + ':' +
+        IntToStr(AProgram.InternalMinimumGlslVersion);
+      for ShaderType := Low(ShaderType) to High(ShaderType) do
+      begin
+        ResidentSourceKey := ResidentSourceKey + ':' + IntToStr(Ord(ShaderType)) +
+          ':' + IntToStr(Source[ShaderType].Count);
+        for SourcePart := 0 to Source[ShaderType].Count - 1 do
+          ResidentSourceKey := ResidentSourceKey + ':' +
+            IntToStr(Length(Source[ShaderType][SourcePart])) + ':' +
+            Source[ShaderType][SourcePart];
+      end;
+      if Assigned(FindResident) then
+      begin
+        ReusedResidentProgram := FindResident(ResidentSourceKey);
+        if ReusedResidentProgram <> nil then Exit;
+      end;
+    end;
     CacheKey := '';
     {$if defined(FPC) and not defined(OpenGLES)}
-    { Each Effect still has its own GL program and uniform listeners. Share
-      only the compiled binary, keyed by generated code rather than the
-      identity of the Effect node. This prevents compiling the same ground
-      shader again for every tile's private origin/shadow uniforms. }
+    { Shared effects normally reuse the resident program above this layer.
+      This disk cache also reuses compiled code across graphics contexts,
+      keyed by final source rather than an effect node's identity. }
     if AProgram.CachedDeformation then
       { Preserve the existing rider cache keys exactly. }
       CacheKey := 'rider-program-v1:position3-normal3-tangent4:interleaved:' +
@@ -2565,6 +2896,8 @@ begin
         Bump this layout version if another pre-link binding is introduced. }
       CacheKey := 'world-program-v1:attrib-auto:frag-auto:feedback-none:header-' +
         IntToStr(Ord(InternalUpgradeGlslVersion)) + GLSLCacheHeaderSignature;
+    if AProgram.InternalMinimumGlslVersion>0 then CacheKey:=CacheKey+
+      ':minimum-'+IntToStr(AProgram.InternalMinimumGlslVersion)+GLSLCacheHeaderSignature;
     for ShaderType := Low(ShaderType) to High(ShaderType) do
     begin
       CacheKey := CacheKey + ':' + IntToStr(Ord(ShaderType)) + ':' +
@@ -2596,9 +2929,13 @@ begin
       end;
 
       {$ifndef OpenGLES}
-      if AProgram.CachedDeformation then
-        AProgram.SetTransformFeedbackVaryings([
-          'castle_CachedPosition', 'castle_CachedNormal', 'castle_CachedTangent']);
+      if AProgram.CachedDeformation and not AProgram.CachedDeformationReady and
+        not AProgram.CachedDeformationFused then
+        if InstanceBindingKey<>'' then
+          AProgram.SetTransformFeedbackVaryings([
+            'castle_CachedPositionPadded', 'castle_CachedNormalPadded', 'castle_CachedTangent'])
+        else AProgram.SetTransformFeedbackVaryings([
+            'castle_CachedPosition', 'castle_CachedNormal', 'castle_CachedTangent']);
       {$endif}
     end;
     PrepareTick := GetTickCount64;
@@ -2647,6 +2984,7 @@ const
   VS = {$I fallback.vs.inc};
   FS = {$I fallback.fs.inc};
 begin
+  AProgram.InstanceBatchProgram := False;
   AProgram.Name := 'TShader:Fallback';
   AProgram.AttachShader(stVertex, VS);
   AProgram.AttachShader(stFragment, FS);
@@ -2655,19 +2993,54 @@ begin
   AProgram.UniformMissing := umIgnore;
 end;
 
+function TShader.InstanceLightIndex(const Light:TLightShader):Integer;
+var I:Integer;
+begin
+  Result:=-1;
+  if Light.Light=nil then Exit;
+  for I:=0 to High(InstanceDirectionalLights)do
+    if(InstanceDirectionalLights[I].Node=Light.Node)and
+      (InstanceDirectionalLights[I].WorldCoordinates=Light.Light^.WorldCoordinates)and
+      TMatrix4.PerfectlyEquals(InstanceDirectionalLights[I].Transform,Light.Light^.Transform)then
+      Exit(I);
+end;
+
 function TShader.CodeHash: TShaderCodeHash;
 
   { Add to FCodeHash some stuff that must be added at the end,
     since it can be changed back (replacing previous values) during TShader
     lifetime. }
   procedure CodeHashFinalize;
+  var Light:TLightShader;LightIndex,I:Integer;
   begin
+    if InstanceBindingKey<>'' then begin
+      FCodeHash.AddString('instance-batch-v3-light-rows:'+InstanceBindingKey,1583);
+      { Actual enabled-light numbers include global lights and filtering.
+        The mapping, not heap addresses or numeric light values, is shader ABI. }
+      for Light in LightShaders do begin
+        LightIndex:=InstanceLightIndex(Light);
+        if(LightIndex<0)and(Light.Node is TDirectionalLightNode)then
+          for I:=0 to High(InstanceDirectionalLights)do
+            if InstanceDirectionalLights[I].Node=Light.Node then
+              { A global copy may share the instance-dependent light fields,
+                but have another world transform. It cannot use the scoped
+                row or one representative's draw-wide uniform. }
+              raise EInstanceBatchUnsupported.Create('Unmapped instance global light');
+        FCodeHash.AddString('light-row:'+IntToStr(Light.Number)+':'+IntToStr(LightIndex),1621);
+      end;
+    end;
     FCacheDeformation := FCacheDeformation and (SelectedNode = nil);
+    FCacheDeformationReady:=FCacheDeformationReady and FCacheDeformation and(InstanceBindingKey<>'');
+    FCacheDeformationFused:=FCacheDeformationFused and FCacheDeformation and
+      not FCacheDeformationReady and(InstanceBindingKey<>'');
     FCodeHash.AddInteger(Ord(FCacheDeformation) * 1559);
+    FCodeHash.AddInteger(Ord(FCacheDeformationReady) * 1597);
+    FCodeHash.AddInteger(Ord(FCacheDeformationFused) * 1613);
     FCodeHash.AddInteger(Ord(FCacheDeformationTangents) * 1567);
     FDepthOnly := FDepthOnly and not FAlphaTest and
       (SelectedNode = nil) and (ClipPlanesCount = 0);
     FCodeHash.AddInteger(Ord(FDepthOnly) * 1543);
+    FCodeHash.AddInteger(Ord(FVarianceShadowMap) * 1571);
     FCodeHash.AddInteger(Ord(ShadowSampling) * 1009);
     FCodeHash.AddInteger(Ord(LightingModel) * 503);
     FCodeHash.AddInteger(Ord(ColorSpaceLinear) * 347);
@@ -3005,20 +3378,20 @@ end;
 
 procedure TShader.EnableAlphaTest(const AlphaCutoff: Single);
 var
-  AlphaCutoffStr: String;
+  Uniform: TDynamicUniformSingle;
 begin
   FAlphaTest := true;
-
-  { Convert float to be a valid GLSL constant.
-    Make sure to use dot, and a fixed notation. }
-  AlphaCutoffStr := FloatToStrFDot(AlphaCutoff, ffFixed, { ignored } 0, 4);
-
+  Uniform := TDynamicUniformSingle.Create;
+  Uniform.Name := 'castle_AlphaCutoff';
+  { DynamicUniform declarations normally belong to the vertex stage.
+    Alpha testing consumes this uniform in the fragment stage instead. }
+  Uniform.Value := AlphaCutoff;
+  DynamicUniforms.Add(Uniform);
   FragmentEnd := FragmentEnd +
-    'if (gl_FragColor.a < ' + AlphaCutoffStr + ')' + NL +
+    'if (gl_FragColor.a < castle_AlphaCutoff)' + NL +
     '  discard;' + NL;
 
   FCodeHash.AddInteger(2011);
-  FCodeHash.AddFloat(AlphaCutoff, 2017);
 end;
 
 procedure TShader.EnableBumpMapping(const BumpMapping: TBumpMapping;
@@ -3059,7 +3432,15 @@ procedure TShader.EnableLight(const Number: Cardinal; Light: PLightInstance);
 var
   LightShader: TLightShader;
 begin
-  LightShader := TLightShader.Create;
+  { TRenderer reuses one TShader across draws. Keep a small high-water pool
+    instead of allocating/freeing each light for every visible shape. }
+  if LightShaders.Count < LightShaderPool.Count then
+    LightShader := LightShaderPool[LightShaders.Count]
+  else
+  begin
+    LightShader := TLightShader.Create;
+    LightShaderPool.Add(LightShader);
+  end;
   LightShader.Number := Number;
   LightShader.Light := Light;
   LightShader.Node := Light^.Node;
@@ -3193,6 +3574,17 @@ begin
     if Shaders[I] is TAbstractShaderNode then
       TAbstractShaderNode(Shaders[I]).EventIsSelected.Send(false);
   end;
+end;
+
+function TShader.ProgramIndependentOfNodes: Boolean;
+var I: Integer;
+begin
+  Result := False;
+  if SelectedNode <> nil then Exit;
+  for I := 0 to UniformsNodes.Count - 1 do
+    if not (UniformsNodes[I] is TEffectNode) or
+       (TEffectNode(UniformsNodes[I]).InternalSharedCodeKey = '') then Exit;
+  Result := True;
 end;
 
 procedure TShader.EnableAppearanceEffects(Effects: TMFNode);

@@ -180,6 +180,8 @@ type
     function GLSLAttributeIndex(const AType: TGeometryAttribType;
       const A: TGeometryAttrib; const Index: Cardinal): PtrUInt; overload;
   public
+    { Vertex expansion map retained after FreeData for immutable profile streams. }
+    SourceCoordinateIndices:TCardinalList;
     constructor Create;
     destructor Destroy; override;
 
@@ -437,6 +439,7 @@ end;
 
 destructor TGeometryArrays.Destroy;
 begin
+  SourceCoordinateIndices.Free;
   FreeAndNil(FIndexes);
   FreeAndNil(FTexCoords);
   FreeAndNil(FAttribs);

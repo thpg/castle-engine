@@ -603,7 +603,16 @@ var
   begin
     if not LoadMipmapsFromComposite(CompositeForMipmaps, true) then
     begin
-      if HasGenerateMipmap then
+      if HasGenerateMipmap
+        {$ifdef CASTLE_WEBGL}
+        { Float textures are not necessarily color-renderable in WebGL 2.
+          In particular RGB32F never is. Generating their levels on the CPU
+          avoids incomplete textures without requiring optional FBO extensions. }
+        and not ((Image is TGrayscaleFloatImage) or
+          (Image is TGrayscaleAlphaFloatImage) or (Image is TRGBFloatImage) or
+          (Image is TRGBAlphaFloatImage))
+        {$endif}
+      then
       begin
         CastleTexImage2D(GL_TEXTURE_2D, 0, Image, LoadedSize);
         { hardware-accelerated mipmap generation }

@@ -10,6 +10,10 @@ uniform mat4 castle_ProjectionMatrix;
 attribute vec4 castle_Vertex;
 #ifdef CASTLE_CACHE_DEFORMATION
 uniform int castle_DeformationMode; // 0: original, 1: capture, 2: ready mesh
+#ifdef CASTLE_INSTANCE_DEFORMATION
+varying vec4 castle_CachedPositionPadded;
+varying vec4 castle_CachedNormalPadded;
+#endif
 varying vec3 castle_CachedPosition;
 varying vec3 castle_CachedNormal;
 varying vec4 castle_CachedTangent;
@@ -69,6 +73,14 @@ vec4 castle_apply_color_per_vertex(vec4 color)
 /* CASTLE-MAIN-BEGIN */
 void main(void)
 {
+  #ifdef CASTLE_INSTANCE_DEFORMATION_READY
+  // The linked ready program has no active skin/PSD/cloth deformation inputs.
+  vec4 vertex_object;
+  vec3 normal_object;
+  castle_LoadInstancePose(vertex_object,normal_object);
+  skinMatrix = mat4(1.0);
+  castle_CachedPosition = vertex_object.xyz;
+  #else
   vec4 vertex_object = castle_Vertex;
   vec3 normal_object =
     #if defined(CASTLE_HAS_NORMALS)
@@ -92,10 +104,18 @@ void main(void)
   /* PLUG: vertex_object_space (vertex_object, normal_object) */
   #ifdef CASTLE_CACHE_DEFORMATION
   } else {
+    #ifdef CASTLE_INSTANCE_DEFORMATION
+    castle_LoadInstancePose(vertex_object,normal_object);
+    #endif
     // Cached tangents have already received the native skin transform.
     skinMatrix = mat4(1.0);
   }
   castle_CachedPosition = vertex_object.xyz;
+  #ifdef CASTLE_INSTANCE_DEFORMATION
+  if (castle_DeformationMode == 1 || castle_DeformationMode == 3) {
+  castle_CachedPositionPadded = vertex_object;
+  castle_CachedNormalPadded = vec4(normal_object, 0.0);
+  #endif
   castle_CachedNormal = normal_object;
   vec4 cache_tangent = vec4(0.0, 0.0, 0.0, 1.0);
   #ifdef CASTLE_CACHE_DEFORMATION_TANGENTS
@@ -103,11 +123,19 @@ void main(void)
   /* PLUG: tangent_object_space (cache_tangent) */
   #endif
   castle_CachedTangent = cache_tangent;
+  #ifdef CASTLE_INSTANCE_DEFORMATION_FUSED
+  if (castle_DeformationMode == 3)
+    castle_StoreInstancePose(vertex_object,normal_object,cache_tangent);
+  #endif
   if (castle_DeformationMode == 1) {
     gl_Position = vec4(0.0, 0.0, 0.0, 1.0);
     return;
   }
+  #ifdef CASTLE_INSTANCE_DEFORMATION
+  }
   #endif
+  #endif
+  #endif // CASTLE_INSTANCE_DEFORMATION_READY
 
 
   #ifdef CASTLE_BUGGY_GLSL_READ_VARYING

@@ -21,6 +21,7 @@
   { Shape that can be rendered. }
   TX3DRendererShape = class(TShape)
   private
+    function UsesStagedGroundUpload: Boolean;
     { Generate VBO if needed, and reload VBO contents.
       Assumes GLVertexBufferObject is true.
 
@@ -30,7 +31,7 @@
       twice to the Vbo.
 
       We always keep assertion that Vbo is loaded <=> Arrays data is freed. }
-    procedure LoadArraysToVbo;
+    procedure LoadArraysToVbo(const AllowStagedGround: Boolean = False);
   public
     { Non-nil means that we have obtained TShaderProgramCache instance,
       with valid Hash and ShaderProgram. Note that ShaderProgram may still
@@ -42,8 +43,14 @@
       play nicely with shaders. Otherwise we could recreate shaders at each
       rendering pass. }
     ProgramCache: array [TTotalRenderingPass] of TShaderProgramCache;
+    { The current slot above keeps its owning reference. Stable character
+      templates also retain recent ordinary/instance/posed variants, so a
+      mixed population cannot destroy and relink the same program per draw.
+      These references share the shape's existing GL/effect-source lifetime. }
+    ProgramCacheVariants: array [TTotalRenderingPass] of array of TShaderProgramCache;
 
     Cache: TShapeCache;
+    function GroundBuffersUploaded: Boolean;
 
     { Read-only access for GPU surface queries. Borrowed GL names remain owned
       by the renderer and must be refreshed after a context/cache rebuild. }
@@ -52,15 +59,23 @@
     { Exact vertices selected by the last draw, including cached GPU skinning.
       Query immediately after rendering; buffers remain owned by the shape. }
     function DeformedQueryBuffers(out Coordinates, Indices: TGLBuffer;
-      out Stride, VertexCount, IndexCount: Cardinal; out Posed: Boolean): Boolean;
+      out Stride, VertexCount, IndexCount: Cardinal; out Posed: Boolean;
+      const Instance:ICastleRenderInstance=nil): Boolean;
+    procedure PublishInstancePose(const Instance:ICastleRenderInstance;Base:Cardinal;const Lease:IInterface);
+    function DeformedQueryRange(out Coordinates,Indices:TGLBuffer;
+      out Stride,VertexCount,IndexCount,FirstVertex,NormalFloat:Cardinal;out Posed:Boolean;
+      out Lease:IInterface;const Instance:ICastleRenderInstance):Boolean;
     { Identity of the final index data, including context/reallocation changes.
       Query together with DeformedQueryBuffers, never use a borrowed GL name
       or the triangle count as topology identity. }
     function DeformedQueryTopology: QWord;
-    function DeformedQueryGeometry: QWord;
+    function DeformedQueryGeometry(const Instance:ICastleRenderInstance=nil): QWord;
     { Prepare only static indexed geometry in the native cache, without
       textures, shaders or drawing. Call on the GL thread on a query miss. }
-    function PrepareSurfaceQueryBuffers(const RenderOptions: TCastleRenderOptions): Boolean;
+    { Deferred means that the requested buffers may become ready on a later
+      frame. False with Deferred = false indicates an unsupported layout. }
+    function PrepareSurfaceQueryBuffers(const RenderOptions: TCastleRenderOptions;
+      out Deferred: Boolean): Boolean;
   public
 
     { Assign this each time before passing this shape to RenderShape. }
@@ -113,14 +128,16 @@ begin
 end;
 
 function TX3DRendererShape.DeformedQueryBuffers(out Coordinates, Indices: TGLBuffer;
-  out Stride, VertexCount, IndexCount: Cardinal; out Posed: Boolean): Boolean;
+  out Stride, VertexCount, IndexCount: Cardinal; out Posed: Boolean;
+  const Instance:ICastleRenderInstance): Boolean;
+var Pose:TShapePoseCache;Data:TObject;Streams:TShapeProfileStreams;
 begin
   Coordinates:=GLObjectNone;Indices:=GLObjectNone;
   Stride:=0;VertexCount:=0;IndexCount:=0;Posed:=false;
   Result:=(Cache<>nil) and (Cache.Arrays<>nil) and (Cache.Vbo[vtCoordinate]<>GLObjectNone) and
     (Cache.Arrays.Primitive=gpTriangles) and (Cache.VboToReload=[]);
   if not Result then Exit;
-  Posed:=Cache.PoseValid;
+  Pose:=Cache.PoseCache(Instance);Posed:=Pose.PoseValid;
   { A rigid attachment (e.g. the helmet) can inherit a Skin traversal node
     without belonging to its animated shapes. Its ordinary vertex buffer is
     already the rendered geometry; waiting for a posed buffer would omit it
@@ -129,10 +146,52 @@ begin
      Cache.Arrays.HasSkinJoints0 and (State.Skin.InternalMeshCalculation<>mcCpu) and
      not Posed then Exit(false);
   Coordinates:=Cache.Vbo[vtCoordinate];Stride:=Cache.Arrays.CoordinateSize;
+  Data:=ResolveInstanceValue(Instance,Geometry);
+  if Data is TCastleRenderVertexData then begin
+    Streams:=Cache.ProfileStreams(TCastleRenderVertexData(Data));Coordinates:=Streams.Coordinate;
+  end;
   VertexCount:=Cache.Arrays.Count;
-  if Posed then begin Coordinates:=Cache.PoseVbo[Cache.PoseRead];Stride:=10*SizeOf(Single);end;
+  if Posed then begin Coordinates:=Pose.PoseVbo[Pose.PoseRead];Stride:=10*SizeOf(Single);end;
   if Cache.Arrays.HasIndexes then begin Indices:=Cache.Vbo[vtIndex];IndexCount:=Cache.Arrays.IndexesCount;end
   else IndexCount:=VertexCount;
+end;
+
+procedure TX3DRendererShape.PublishInstancePose(const Instance:ICastleRenderInstance;
+  Base:Cardinal;const Lease:IInterface);
+var P:TShapePoseCache;
+begin
+  {$ifndef OpenGLES}
+  P:=Cache.PoseCache(Instance);P.SharedLease:=Lease;P.SharedBase:=Base;
+  P.SharedRevision:=Instance.UniformRevision;P.SharedGeneration:=InstanceDeformationPool.Generation;
+  P.SharedGeometry:=DeformedQueryGeometry(Instance);
+  {$endif}
+end;
+
+function TX3DRendererShape.DeformedQueryRange(out Coordinates,Indices:TGLBuffer;
+  out Stride,VertexCount,IndexCount,FirstVertex,NormalFloat:Cardinal;out Posed:Boolean;
+  out Lease:IInterface;const Instance:ICastleRenderInstance):Boolean;
+var P:TShapePoseCache;Pool:TInstanceDeformationPool;
+begin
+  FirstVertex:=0;NormalFloat:=3;Lease:=nil;
+  {$ifndef OpenGLES}
+  if ExportInstancePoseRanges and (Instance<>nil) and (Cache<>nil) and
+     (Cache.Arrays<>nil) and (Cache.VboToReload=[]) then begin
+    P:=Cache.PoseCache(Instance);
+    if (P.SharedLease<>nil) and (P.SharedRevision=Instance.UniformRevision) then begin
+      Pool:=InstanceDeformationPool;
+      if (P.SharedGeneration=Pool.Generation) and (Pool.Buffer<>0) and
+         (P.SharedGeometry=DeformedQueryGeometry(Instance)) then begin
+        Pool.MakeVisible;
+        Lease:=P.SharedLease;FirstVertex:=P.SharedBase;NormalFloat:=4;
+        Coordinates:=Pool.Buffer;Stride:=InstanceDeformationVertexBytes;VertexCount:=Cache.Arrays.Count;
+        Indices:=GLObjectNone;IndexCount:=VertexCount;
+        if Cache.Arrays.HasIndexes then begin Indices:=Cache.Vbo[vtIndex];IndexCount:=Cache.Arrays.IndexesCount end;
+        Posed:=True;Exit(True);
+      end;
+    end;
+  end;
+  {$endif}
+  Result:=DeformedQueryBuffers(Coordinates,Indices,Stride,VertexCount,IndexCount,Posed,Instance);
 end;
 
 function TX3DRendererShape.DeformedQueryTopology: QWord;
@@ -140,17 +199,23 @@ begin
   if Cache <> nil then Result := Cache.DeformedTopologyId else Result := 0;
 end;
 
-function TX3DRendererShape.DeformedQueryGeometry: QWord;
+function TX3DRendererShape.DeformedQueryGeometry(const Instance:ICastleRenderInstance): QWord;
+var Data:TObject;
 begin
-  if Cache <> nil then Result := Cache.DeformedGeometryId else Result := 0;
+  Result:=0;if Cache=nil then Exit;
+  Result:=Cache.DeformedGeometryId;
+  Data:=ResolveInstanceValue(Instance,Geometry);
+  if Data is TCastleRenderVertexData then
+    Result:=Cache.ProfileStreams(TCastleRenderVertexData(Data)).GeometryId;
 end;
 
 function TX3DRendererShape.PrepareSurfaceQueryBuffers(
-  const RenderOptions: TCastleRenderOptions): Boolean;
+  const RenderOptions: TCastleRenderOptions; out Deferred: Boolean): Boolean;
 {$ifdef CASTLE_WEBGL}
 begin
   { Native GPU terrain-query preparation requires buffer readback and numeric
     GL names. Browser callers use the CPU geometry query path. }
+  Deferred := false;
   Result := false;
 end;
 {$else}
@@ -161,6 +226,7 @@ var
   Generator: TArraysGenerator;
   OldArray, OldIndex: GLint;
 begin
+  Deferred := false;
   if SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount) then
     Exit(true);
   Result := false;
@@ -176,6 +242,23 @@ begin
   { IncReference may have returned a cache already prepared by another shape. }
   if SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount) then
     Exit(true);
+  if Cache.GroundUploadPending then
+  begin
+    { Keep the layout already being uploaded. The shared transfer budget
+      also applies when Focus or culling keeps the shape out of world renders. }
+    LoadArraysToVbo(True);
+    Deferred := Cache.GroundUploadPending;
+    Exit(SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount));
+  end;
+  if UsesStagedGroundUpload then
+  begin
+    if GroundArraysBuildFrame = TFramesPerSecond.RenderFrameId then
+    begin
+      Deferred := true;
+      Exit;
+    end;
+    GroundArraysBuildFrame := TFramesPerSecond.RenderFrameId;
+  end;
   { The same cache owns both preparations. Never change a valid warm cache,
     and force all VBO data to reload when a later draw completes the layout. }
   Cache.SurfaceQueryOnly := true;
@@ -184,6 +267,12 @@ begin
   Generator := GeneratorClass.Create(Self);
   try Cache.Arrays := Generator.GenerateArrays;
   finally Generator.Free end;
+  if UsesStagedGroundUpload then
+  begin
+    LoadArraysToVbo(True);
+    Deferred := Cache.GroundUploadPending;
+    Exit(SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount));
+  end;
   glGetIntegerv(GL_ARRAY_BUFFER_BINDING, @OldArray);
   glGetIntegerv(GL_ELEMENT_ARRAY_BUFFER_BINDING, @OldIndex);
   try LoadArraysToVbo;
@@ -235,7 +324,8 @@ function FastUpdateArrays(const Shape: TX3DRendererShape): Boolean;
         ItemSize := ItemSize + SizeOf(TVector4);
       Size := Count * ItemSize;
 
-      if (Cache.VboAllocatedUsage = GL_STREAM_DRAW) and
+      if (Cache.SharedVbo[vtCoordinate] = nil) and
+         (Cache.VboAllocatedUsage = GL_STREAM_DRAW) and
          { Comparing the byte sizes also makes sure that previous and new coordinates
            count stayed the same.
            (Well, assuming we didn't change the Count, and simultaneously changed
@@ -344,10 +434,24 @@ begin
   inherited;
 end;
 
-procedure TX3DRendererShape.LoadArraysToVbo;
+function TX3DRendererShape.UsesStagedGroundUpload: Boolean;
+begin
+  Result := (Geometry <> nil) and Geometry.MetadataBoolean['castle.stagedGroundUpload'] and
+    not DynamicGeometry and SpatialIndexBuffersSupported and
+    ((Cache = nil) or not Cache.RenderOptions.ShareSourceGeometry);
+end;
+
+function TX3DRendererShape.GroundBuffersUploaded: Boolean;
+begin
+  if not UsesStagedGroundUpload then Exit(True);
+  Result := (Cache <> nil) and not Cache.GroundUploadPending and
+    (Cache.Arrays <> nil) and not Cache.SurfaceQueryOnly and (Cache.VboToReload = []);
+end;
+
+procedure TX3DRendererShape.LoadArraysToVbo(const AllowStagedGround: Boolean);
 begin
   Assert(Cache <> nil);
-  Cache.LoadArraysToVbo(DynamicGeometry);
+  Cache.LoadArraysToVbo(DynamicGeometry, AllowStagedGround and not GroundBuffersUploaded);
 end;
 
 {$endif}

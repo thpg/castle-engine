@@ -168,6 +168,7 @@ type
 
     FShadowCasterClearDepth: Boolean;
     FShadowCasterSubset: TCastleTransformList; { borrowed during an explicit subset pass }
+    FSubsetSelfOnly:Boolean;
       AllShapesCollector, FilteredShapesCollector: TShapesCollector;
       ShapesRenderer: TShapesRenderer;
 
@@ -476,7 +477,7 @@ type
       Used to warm driver shader variants without displaying loading models. }
     procedure InternalRenderSubset(const Camera: TRenderingCamera;
       const Items: TCastleTransformList; const Filter: TCollectedShapeFilter = nil;
-      const ClearDepthBuffer: Boolean = True);
+      const ClearDepthBuffer: Boolean = True;const SelfOnly:Boolean=False);
 
     var
       { Set these to non-1 to deliberately distort field of view / aspect ratio.
@@ -1425,7 +1426,8 @@ uses DOM, Math, TypInfo, CastleFrustum,
   CastleGLUtils, CastleLog, CastleStringUtils,
   CastleSoundEngine, CastleGLVersion, CastleTextureImages, X3DFields,
   CastleInternalSettings, CastleXmlUtils, CastleUriUtils, CastleInternalRenderer,
-  CastleRenderContext, CastleApplicationProperties, X3DLoad, CastleInternalGLUtils;
+  CastleRenderContext, CastleApplicationProperties, X3DLoad, CastleInternalGLUtils,
+  CastleRendererInternalShader;
 
 {$define read_implementation}
 {$I castleviewport_autonavigation.inc}
@@ -2803,11 +2805,13 @@ var
   LocalFrustum: TFrustum;
   SavedTransformation: PTransformation;
   SavedFrustum: PFrustum;
+  CollectStarted:TTimerResult;
 begin
   { Calculate contents of AllShapesCollector.
     This way Items.Render, with all transformation calcuations,
     frustum tests etc. is done only once, no matter how many times we need to
     call RenderOnePass. }
+  if ProfileSharedEffects then CollectStarted:=Timer;
   AllShapesCollector.Clear;
   Assert(Params.Collector = AllShapesCollector);
   Params.Frustum := @Params.RenderingCamera.Frustum;
@@ -2823,7 +2827,7 @@ begin
     SavedFrustum := Params.Frustum;
     try
       for Caster in FShadowCasterSubset do
-        if Caster.ExistsInRoot and Caster.HasWorldTransform then
+        if (Caster.ExistsInRoot or FSubsetSelfOnly) and Caster.HasWorldTransform then
         begin
           ParentTransformation.Init;
           if Caster.Parent <> nil then
@@ -2839,6 +2843,8 @@ begin
     end;
   end;
 
+  if ProfileSharedEffects then
+    CollectShapesSeconds:=CollectShapesSeconds+TimerSeconds(Timer,CollectStarted);
   // call RenderOnePass multiple times, filtering AllShapesCollector in different ways
   if Params.UsingShadowVolumes then
     RenderWithShadowVolumes(MainLightPosition)
@@ -2856,10 +2862,11 @@ end;
 
 procedure TCastleViewport.InternalRenderSubset(const Camera: TRenderingCamera;
   const Items: TCastleTransformList; const Filter: TCollectedShapeFilter;
-  const ClearDepthBuffer: Boolean);
-var SavedClearDepth: Boolean; SavedSubset: TCastleTransformList; SavedFilter: TCollectedShapeFilter;
+  const ClearDepthBuffer: Boolean;const SelfOnly:Boolean);
+var SavedClearDepth,SavedSelfOnly: Boolean; SavedSubset: TCastleTransformList; SavedFilter: TCollectedShapeFilter;
 begin
   Assert(Items <> nil);
+  SavedSelfOnly:=FSubsetSelfOnly;FSubsetSelfOnly:=SelfOnly;
   SavedClearDepth := FShadowCasterClearDepth;
   FShadowCasterClearDepth := ClearDepthBuffer;
   SavedSubset := FShadowCasterSubset;
@@ -2869,6 +2876,7 @@ begin
   try
     RenderFromViewEverything(Camera);
   finally
+    FSubsetSelfOnly:=SavedSelfOnly;
     FShadowCasterClearDepth := SavedClearDepth;
     FShadowCasterSubset := SavedSubset;
     AllShapesCollector.ShapeFilter := SavedFilter;
@@ -3014,6 +3022,7 @@ begin
   { various FRenderParams initialization }
   FRenderParams.UserPass := CustomRenderingPass;
   FRenderParams.RenderingCamera := RenderingCamera;
+  FRenderParams.InternalRenderSelfOnly:=FSubsetSelfOnly;
   FRenderParams.Collector := AllShapesCollector;
   FRenderParams.RendererToPrepareShapes := ShapesRenderer.Renderer;
 

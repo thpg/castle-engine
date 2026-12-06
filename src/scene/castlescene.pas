@@ -168,6 +168,12 @@ type
 
       { Used by LocalRenderInside }
       FilteredShapes: TShapeList;
+      { Borrowed pointers, owned by this scene's shape tree. Never retained by
+        the camera. No full-tree traversal for each small resource slice. }
+      FWarmupShapes, FWarmupResources: TShapeList;
+      FWarmupShapesHash, FWarmupResourcesRevision: QWord;
+      FWarmupShapesValid, FWarmupResourcesValid: Boolean;
+      FResourceRevision, FWarmupListBuilds: QWord;
 
       { Valid only during TCastleScene.LocalRender.
         Callbacks assigned to ShapeCullingFunc and ShapeCullingOctreeFunc may use it. }
@@ -175,6 +181,8 @@ type
 
       FShapeFrustumCulling, FSceneFrustumCulling: Boolean;
       FSceneOcclusionCulling: Boolean;
+      FStaticOcclusionGrouping: Boolean;
+      FStaticOcclusionIndex: TStaticOcclusionIndex;
       FRenderOptions: TCastleRenderOptions;
       FTransformOptimization: TTransformOptimization;
 
@@ -184,11 +192,14 @@ type
       Render_Collector: TShapesCollector;
 
     { Collect Shape, adding it to Render_Collector. }
-    procedure CollectShape_NoTests(const Shape: TGLShape);
+    procedure CollectShape_NoTests(const Shape: TGLShape; const ShapeAlreadyFiltered: Boolean = False);
     { Render Shape if all tests pass.
       Checks everything except TestShapeVisibility callback,
       so it assumes that filtering by TestShapeVisibility is already done. }
-    procedure CollectShape_SomeTests(const Shape: TGLShape);
+    procedure CollectShape_SomeTests(const Shape: TGLShape; const ShapeAlreadyFiltered: Boolean = False);
+    procedure CollectWarmupShape(const Shape:TShape);
+    function WarmupShapes(const Params: TRenderParams): TShapeList;
+    procedure EnsureStaticOcclusionIndex;
 
     procedure ResetShapeVisible(const Shape: TShape);
 
@@ -409,6 +420,19 @@ type
       method when there are already no associations with current OpenGL context.
       This is called automatically from the destructor. }
     procedure GLContextClose; override;
+    procedure InternalChangedField(const AField: TX3DField; const Change: TX3DChange); override;
+    property InternalResourceRevision: QWord read FResourceRevision;
+    property InternalWarmupListBuilds: QWord read FWarmupListBuilds;
+    function InternalWarmupEnvironmentRevision: QWord;
+
+    { Shared-graph render adapter: same pass exclusions and custom filters as
+      normal collection, without testing the evaluator's last-pose bounds. }
+    function InternalInstanceShapeVisible(const Shape: TGLShape;
+      const Params: TRenderParams): Boolean;
+    procedure InternalCollectInstanceShape(const Shape: TGLShape;
+      const Params: TRenderParams; const SceneMatrix: TMatrix4);
+    procedure InternalCollectInstanceTemplate(const Template:TCastleInstanceTemplate;
+      const Params:TRenderParams;const SceneMatrix:TMatrix4);
 
     procedure PrepareResources(const Options: TPrepareResourcesOptions;
       const Params: TPrepareParams); override;
@@ -559,6 +583,9 @@ type
 
     property OnRenderShapeFilter: TRenderShapeFilter
       read FOnRenderShapeFilter write FOnRenderShapeFilter;
+    { Internal lazy index for explicitly static scenes. Rebuilt on geometry,
+      transform, Switch or visibility revision, not on camera LOD selection. }
+    function InternalStaticOcclusionGroup(const Shape: TGLShape): TStaticOcclusionGroup;
   published
     { Improve performance of rendering by checking for each shape whether
       it is inside frustum (camera pyramid of view) before rendering.
@@ -588,6 +615,11 @@ type
       the rendered pose. Depth testing still hides them behind real walls. }
     property SceneOcclusionCulling: Boolean
       read FSceneOcclusionCulling write FSceneOcclusionCulling default true;
+
+    { Opt in only when CPU bounds enclose rendered geometry. The index never
+      extends the lifetime of a negative visibility result. }
+    property StaticOcclusionGrouping: Boolean
+      read FStaticOcclusionGrouping write FStaticOcclusionGrouping default false;
 
     { Does this scene receive shadows by shadow volumes. }
     property ReceiveShadowVolumes: boolean
@@ -722,7 +754,7 @@ const
 
 implementation
 
-uses Math,
+uses Math, CastleInternalResourceWarmup,
   CastleGLVersion, CastleLog, CastleStringUtils, CastleApplicationProperties,
   CastleShapeInternalRenderShadowVolumes, CastleUriUtils, CastleProjection,
   CastleComponentSerialize, CastleRenderContext, CastleFilesUtils,
@@ -800,6 +832,8 @@ begin
   FShadowCatcher := false;
 
   FilteredShapes := TShapeList.Create;
+  FWarmupShapes := TShapeList.Create;
+  FWarmupResources := TShapeList.Create;
   FTempPrepareParams := TPrepareParams.Create;
 end;
 
@@ -811,6 +845,9 @@ begin
   { Make sure to free TCastleScene resources now, even though TCastleTransform.Destroy
     will also call it later -- but then we are in more "uninitialized" state. }
   GLContextClose;
+
+  FreeAndNil(FWarmupShapes);
+  FreeAndNil(FWarmupResources);
 
   { Release now all connections between RootNode and Renderer.
 
@@ -890,6 +927,11 @@ procedure TCastleScene.GLContextClose;
   end;
 
 begin
+  Inc(FResourceRevision);
+  FWarmupShapesValid := false;
+  FWarmupResourcesValid := false;
+  if FWarmupShapes <> nil then FWarmupShapes.Clear;
+  if FWarmupResources <> nil then FWarmupResources.Clear;
   inherited;
 
   PreparedRender := false;
@@ -898,10 +940,28 @@ begin
   ScreenEffectsGLContextClose;
 
   ShapesGLContextClose;
+  FreeAndNil(FStaticOcclusionIndex);
 
   ScheduleUpdateGeneratedTextures;
 
   InternalInvalidateBackgroundRenderer;
+end;
+
+procedure TCastleScene.EnsureStaticOcclusionIndex;
+begin
+  if FStaticOcclusionIndex = nil then
+    FStaticOcclusionIndex := TStaticOcclusionIndex.Create;
+  if not FStaticOcclusionIndex.Matches(InternalAllLodShapesHash, InternalFixedLodSnapshotRevision) then
+    FStaticOcclusionIndex.Build(Shapes.TraverseList(False, False),
+      InternalAllLodShapesHash, InternalFixedLodSnapshotRevision);
+end;
+
+function TCastleScene.InternalStaticOcclusionGroup(const Shape: TGLShape): TStaticOcclusionGroup;
+begin
+  Result := nil;
+  if not FStaticOcclusionGrouping or (Shapes = nil) then Exit;
+  EnsureStaticOcclusionIndex;
+  Result := Shape.StaticOcclusionGroup;
 end;
 
 function TCastleScene.ShapeFog(const Shape: TShape; const GlobalFog: TFogNode): TFogFunctionality;
@@ -924,7 +984,7 @@ begin
     Result := RenderOptions;
 end;
 
-procedure TCastleScene.CollectShape_NoTests(const Shape: TGLShape);
+procedure TCastleScene.CollectShape_NoTests(const Shape: TGLShape; const ShapeAlreadyFiltered: Boolean);
 
   function SceneTransformDynamic: Boolean;
   begin
@@ -946,6 +1006,10 @@ procedure TCastleScene.CollectShape_NoTests(const Shape: TGLShape);
   end;
 
 begin
+  if (Shape.Node <> nil) and (Shape.Node.InternalRenderDistance > 0) and
+     not ResourceWarmupActive and (Render_Params.RenderingCamera.Target = rtScreen) and
+     (PointsDistanceSqr(Shape.BoundingSphereCenter, RenderCameraPosition) >
+      Sqr(Shape.Node.InternalRenderDistance + Shape.BoundingSphereRadius)) then Exit;
   { Whether the Shape is rendered directly or through batching,
     mark it "was visible this frame".
     Shape passed the frustum culling, distance culling
@@ -958,22 +1022,227 @@ begin
 
   Render_Collector.Add(Shape, EffectiveRenderOptions,
     Render_Params.Transformation^.Transform, SceneTransformDynamic,
-    Render_Params.DepthRange, ReceiveShadowVolumes, ShadowCatcher);
+    Render_Params.DepthRange, ReceiveShadowVolumes, ShadowCatcher,
+    Render_Params.InstanceValues, ShapeAlreadyFiltered);
   IsVisibleNow := true;
 end;
 
-procedure TCastleScene.CollectShape_SomeTests(const Shape: TGLShape);
+function TCastleScene.InternalInstanceShapeVisible(const Shape: TGLShape;
+  const Params: TRenderParams): Boolean;
 begin
+  Result := (Shape <> AvoidShapeRendering) and
+    ((not (AvoidNonShadowCasterRendering or
+       (Params.RenderingCamera.Target in [rtShadowMap,rtVarianceShadowMap]))) or Shape.ShadowCaster);
+  if Result and (Shape.Node <> nil) and (Shape.Node.InternalRenderDistance > 0) and
+     not ResourceWarmupActive and (Params.RenderingCamera.Target = rtScreen) then
+    Result := PointsDistanceSqr(Shape.BoundingSphereCenter, Params.LocalCameraPosition) <=
+      Sqr(Shape.Node.InternalRenderDistance + Shape.BoundingSphereRadius);
+  if Result and Assigned(FOnRenderShapeFilter) then
+    Result := FOnRenderShapeFilter(Shape.Node, Params);
+end;
+
+procedure TCastleScene.InternalCollectInstanceShape(const Shape: TGLShape;
+  const Params: TRenderParams; const SceneMatrix: TMatrix4);
+var SavedMode:TRenderingMode;
+begin
+  { A shared source may be detached from the viewport for its entire lifetime.
+    Its actual render entry must register cleanup just like ordinary Render,
+    otherwise shapes keep references to closed programs across context reopen. }
+  RegisterGLContextClose;
+  FWasVisibleFrameId := TFramesPerSecond.RenderFrameId;
+  if Shape.Node <> nil then
+    Shape.Node.InternalWasVisibleFrameId := TFramesPerSecond.RenderFrameId;
+  Shape.Fog := ShapeFog(Shape, Params.GlobalFog as TFogNode);
+  SavedMode:=RenderOptions.Mode;
+  if Params.RenderingCamera.Target in [rtShadowMap,rtVarianceShadowMap] then
+    RenderOptions.Mode:=rmDepth;
+  try
+    TShapesCollector(Params.Collector).Add(Shape, EffectiveRenderOptions,
+      SceneMatrix, true, Params.DepthRange, ReceiveShadowVolumes, ShadowCatcher,
+      Params.InstanceValues);
+  finally RenderOptions.Mode:=SavedMode end;
+  IsVisibleNow := true;
+end;
+
+procedure TCastleScene.InternalCollectInstanceTemplate(const Template:TCastleInstanceTemplate;
+  const Params:TRenderParams;const SceneMatrix:TMatrix4);
+var I:Integer;Shape:TGLShape;SavedMode:TRenderingMode;
+begin
+  if(Template=nil)or(Template.Count=0)then Exit;
+  RegisterGLContextClose;
+  FWasVisibleFrameId:=TFramesPerSecond.RenderFrameId;
+  if Template.BeginSceneFrame(Self,Params.GlobalFog)then
+  for I:=0 to Template.Count-1 do begin
+    Shape:=Template[I];
+    if Shape.Node<>nil then Shape.Node.InternalWasVisibleFrameId:=TFramesPerSecond.RenderFrameId;
+    Shape.Fog:=ShapeFog(Shape,Params.GlobalFog as TFogNode);
+  end;
+  SavedMode:=RenderOptions.Mode;
+  if Params.RenderingCamera.Target in[rtShadowMap,rtVarianceShadowMap]then RenderOptions.Mode:=rmDepth;
+  try
+    TShapesCollector(Params.Collector).AddInstanceTemplate(Template,EffectiveRenderOptions,
+      SceneMatrix,Params.DepthRange,ReceiveShadowVolumes,ShadowCatcher,Params.InstanceValues);
+  finally RenderOptions.Mode:=SavedMode end;
+  IsVisibleNow:=True;
+end;
+
+procedure TCastleScene.CollectShape_SomeTests(const Shape: TGLShape; const ShapeAlreadyFiltered: Boolean);
+var WarmRevision, WarmHash: QWord;
+begin
+  if ResourceWarmupActive then
+  begin WarmRevision:=FResourceRevision;WarmHash:=InternalAllLodShapesHash end;
+  if ResourceWarmupSliced and not Shape.InternalTexturesPrepared then
+  begin
+    if not ResourceWarmupPrepareAllowed then Exit;
+    Inc(InternalDirty);
+    try
+      Shape.PrepareResources;
+    finally Dec(InternalDirty) end;
+    if (WarmRevision<>FResourceRevision) or (WarmHash<>InternalAllLodShapesHash) then
+    begin ResourceWarmupInvalidated;Exit end;
+  end;
   if Assigned(FOnRenderShapeFilter) and
      not FOnRenderShapeFilter(Shape.Node, Render_Params) then Exit;
+  if ResourceWarmupActive and
+    ((WarmRevision<>FResourceRevision) or (WarmHash<>InternalAllLodShapesHash)) then
+  begin ResourceWarmupInvalidated;Exit end;
   if (Shape <> AvoidShapeRendering) and
      ( (not AvoidNonShadowCasterRendering) or Shape.ShadowCaster) and
      ( { implement TAbstractShapeNode.Visible here, by a trivial check }
        (Shape.Node = nil) or Shape.Node.Visible
      ) then
   begin
-    CollectShape_NoTests(Shape);
+    CollectShape_NoTests(Shape, ShapeAlreadyFiltered);
   end;
+end;
+
+procedure TCastleScene.CollectWarmupShape(const Shape:TShape);
+begin
+  FWarmupShapes.Add(Shape);
+end;
+
+procedure TCastleScene.InternalChangedField(const AField: TX3DField; const Change: TX3DChange);
+var
+  UniformLightChange, AnimationValuesChange: Boolean;
+  Light: TAbstractLightNode;
+begin
+  UniformLightChange := false;
+  if (AField <> nil) and (AField.ParentNode is TAbstractLightNode) then
+  begin
+    Light := TAbstractLightNode(AField.ParentNode);
+    { These are uniforms in TLightShader. Intensity zero does not remove
+      a light from the renderer's cohort (On does). Riders update their
+      local sun direction as they turn; this must not restart warmup. }
+    UniformLightChange := (AField = Light.FdIntensity) or (AField = Light.FdColor);
+    if Light is TAbstractDirectionalLightNode then
+      UniformLightChange := UniformLightChange or
+        (AField = TAbstractDirectionalLightNode(Light).FdDirection);
+  end;
+  AnimationValuesChange := (AField is TX3DMultField) and
+    (Change in [chCoordinate, chNormal, chTangent]) and
+    TX3DMultField(AField).InternalFixedLayoutAnimationValues;
+  { Pose/instance uniforms and transforms do not replace GPU resources.
+    Material, effect, texture and geometry changes do, including redisplay
+    (fog type) and visible-non-geometry (Effect.enabled). }
+  if ((AField<>nil) and (AField.InternalSnapshotDependency or
+     ((Change=chNone) and ((AField is TSFNode) or (AField is TMFNode))))) or
+    (not UniformLightChange and not AnimationValuesChange and
+    not (Change in [chNone, chTransform, chViewpointVectors, chViewpointProjection,
+    chEnvironmentalSensorBounds, chTimeStopStart, chDragSensorEnabled,
+    chNavigationInfo, chBBox])) then
+    Inc(FResourceRevision);
+  inherited InternalChangedField(AField, Change);
+end;
+
+function TCastleScene.InternalWarmupEnvironmentRevision: QWord;
+var Light:TLightInstance;
+begin
+  Result := 0;
+  if (CastGlobalLights and (InternalGlobalLights.Count <> 0)) or (FogStack.Top <> nil) then
+    Result := FResourceRevision + 1;
+  { A point/spot light moving with a parent transform changes which shapes
+    receive it. Directional and environment lights have no positional
+    selection; animated actors exporting those lights must keep progress. }
+  if CastGlobalLights then
+    for Light in InternalGlobalLights do
+      if Light.Node is TAbstractPositionalLightNode then
+        Exit(InternalSnapshotRevision + 1);
+end;
+
+function TCastleScene.WarmupShapes(const Params: TRenderParams): TShapeList;
+type
+  TResourceBuckets = {$ifdef FPC}specialize{$endif} TObjectDictionary<TObject, TShapeList>;
+var
+  Buckets: TResourceBuckets;
+  Bucket: TShapeList;
+  Item, Previous: TShape;
+  Light: TLightInstance;
+  Shared: Boolean;
+  BuildRevision, BuildHash: QWord;
+begin
+  BuildRevision:=FResourceRevision;BuildHash:=InternalAllLodShapesHash;
+  if not FWarmupShapesValid or (FWarmupShapesHash <> InternalAllLodShapesHash) then
+  begin
+    FWarmupShapes.Clear;
+    FWarmupShapes.AllocateAtLeast(Shapes.MaxShapesCount);
+    Shapes.TraverseAllLods({$ifdef FPC}@{$endif}CollectWarmupShape, true, false);
+    if (BuildRevision<>FResourceRevision) or (BuildHash<>InternalAllLodShapesHash) then
+    begin ResourceWarmupInvalidated;Exit(nil) end;
+    FWarmupShapesHash := InternalAllLodShapesHash;
+    FWarmupShapesValid := true;
+    FWarmupResourcesValid := false;
+    Inc(FWarmupListBuilds);
+  end;
+  Result := FWarmupShapes;
+  if not ResourceWarmupUniqueResources then Exit;
+  { A shared immutable X3D model needs one resource preparation, not one per
+    parked car. Restrict this to the transform-independent renderer path.
+    Local light selection, volumetric fog, custom shaders, skins, clip planes
+    and group effects keep the complete ordinal roster. }
+  if (Params.GlobalFog <> nil) or (FogStack.Top <> nil) then Exit;
+  if Params.GlobalLights <> nil then
+    for Light in TLightInstancesList(Params.GlobalLights) do
+      if (Light.Node <> nil) and
+        (not (Light.Node is TDirectionalLightNode) or (Light.Node.FdEffects.Count <> 0)) then Exit;
+  if not FWarmupResourcesValid or (FWarmupResourcesRevision <> FResourceRevision) then
+  begin
+    FWarmupResources.Clear;
+    FWarmupResources.AllocateAtLeast(FWarmupShapes.Count);
+    Buckets := TResourceBuckets.Create([doOwnsValues]);
+    try
+      for Item in FWarmupShapes do
+      begin
+        if (BuildRevision<>FResourceRevision) or (BuildHash<>InternalAllLodShapesHash) then
+        begin ResourceWarmupInvalidated;Exit(nil) end;
+        Shared := false;
+        if (Item.Node <> nil) and not TGLShape(Item).DisableSharedCache and
+          not Item.DynamicGeometry and (Item.State.Skin = nil) and
+          (Item.State.Humanoid = nil) and (Item.State.LocalFog = nil) and
+          (Item.State.ClipPlanes = nil) and (Item.State.Effects = nil) and
+          ((Item.State.Lights = nil) or (Item.State.Lights.Count = 0)) and
+          ((Item.State.Appearance = nil) or (Item.State.Appearance.FdShaders.Count = 0)) then
+        begin
+          if not Buckets.TryGetValue(Item.Node, Bucket) then
+          begin
+            Bucket := TShapeList.Create;
+            Buckets.Add(Item.Node, Bucket);
+          end;
+          for Previous in Bucket do
+            if (Previous.Geometry = Item.Geometry) and
+              (TGLShape(Previous).OverrideRenderOptions = TGLShape(Item).OverrideRenderOptions) and
+              Previous.State.Equals(Item.State, true) then
+            begin Shared := true; Break end;
+          if not Shared then Bucket.Add(Item);
+        end;
+        if not Shared then FWarmupResources.Add(Item);
+      end;
+    finally Buckets.Free end;
+    if (BuildRevision<>FResourceRevision) or (BuildHash<>InternalAllLodShapesHash) then
+    begin ResourceWarmupInvalidated;Exit(nil) end;
+    FWarmupResourcesRevision := FResourceRevision;
+    FWarmupResourcesValid := true;
+  end;
+  Result := FWarmupResources;
 end;
 
 procedure TCastleScene.LocalRenderInside(
@@ -1021,7 +1290,10 @@ procedure TCastleScene.LocalRenderInside(
   end;
 
 var
-  I: Integer;
+  I, First, PastLast: Integer;
+  WarmShapes, ActiveShapes: TShapeList;
+  WarmRevision, WarmHash: QWord;
+  GroupFiltered: Boolean;
 begin
   { We update XxxVisible only for one value of Params.Transparent.
     Otherwise, we would increase it twice.
@@ -1032,16 +1304,57 @@ begin
     Params.Statistics.ShapesVisible := Params.Statistics.ShapesVisible +
       ShapesActiveVisibleCount;
     { also do this only once per frame }
-    UpdateVisibilitySensors;
+    if not ResourceWarmupActive then UpdateVisibilitySensors;
   end;
 
   Render_Params := Params;
   Render_TestShapeVisibility := TestShapeVisibility;
   Render_Collector := Params.Collector as TShapesCollector;
 
-  ShapesFilter(Shapes, true, true, false, TestShapeVisibility, FilteredShapes);
+  if ResourceWarmupActive then
+  begin
+    WarmShapes := WarmupShapes(Params);
+    if WarmShapes=nil then Exit;
+    WarmRevision:=FResourceRevision;WarmHash:=InternalAllLodShapesHash;
+    ResourceWarmupShapeRange(WarmShapes.Count, First, PastLast);
+    for I := First to PastLast - 1 do
+    begin
+      { A resource callback may close this scene's GL state and clear the
+        borrowed roster. FastList has no checked Items access; never use
+        the previous range after a generation change. }
+      if (WarmRevision<>FResourceRevision) or (WarmHash<>InternalAllLodShapesHash) or
+        (I>=WarmShapes.Count) then
+      begin ResourceWarmupInvalidated;Break end;
+      CollectShape_SomeTests(TGLShape(WarmShapes[I]));
+    end;
+    Exit;
+  end;
+  { Use only the ordinary built-in frustum predicate. Custom visibility,
+    octree callbacks and resource warmup keep their original traversal.
+    Static grouping is explicitly enabled only for scenes whose CPU bounds
+    enclose their rendered geometry. LOD and ancestor visibility belong to
+    the active roster revision; numeric camera changes never rebuild it. }
+  ActiveShapes := nil;
+  GroupFiltered := False;
+  if UseStaticFrustumRuns and FStaticOcclusionGrouping and
+    FShapeFrustumCulling and (Params.Frustum <> nil) and
+    not Assigned(InternalVisibilityTest) and not Assigned(FOnRenderShapeFilter) and
+    (InternalOctreeRendering = nil) then
+    ActiveShapes := Shapes.TraverseList(True, True, False);
+  if (ActiveShapes <> nil) and (ActiveShapes.Count >= 64) then
+  begin
+    EnsureStaticOcclusionIndex;
+    FStaticOcclusionIndex.FilterVisible(ActiveShapes, InternalShapesHash,
+      Params.Frustum^, TestShapeVisibility, FilteredShapes,
+      { The guards above select ShapePossiblyVisible. With distance culling
+        disabled its only condition is the same local frustum test. }
+      DistanceCulling <= 0, Render_Collector.WholeObjectFilter, Params.Transformation^.Transform,
+      Render_Collector.WholeObjectCategory);
+    GroupFiltered := Assigned(Render_Collector.WholeObjectFilter) and Render_Collector.WholeObjectHandlesShapeFilter;
+  end else
+    ShapesFilter(Shapes, true, true, false, TestShapeVisibility, FilteredShapes);
   for I := 0 to FilteredShapes.Count - 1 do
-    CollectShape_SomeTests(TGLShape(FilteredShapes[I]));
+    CollectShape_SomeTests(TGLShape(FilteredShapes[I]), GroupFiltered);
 end;
 
 procedure TCastleScene.PrepareResources(
@@ -1283,7 +1596,13 @@ begin
     Assert(Params.RendererToPrepareShapes <> nil);
     FTempPrepareParams.RendererToPrepareShapes := Params.RendererToPrepareShapes;
     {$warnings off} // calling deprecated, but for internal purpose -- do not warn
-    PrepareResources([], FTempPrepareParams);
+    if ResourceWarmupSliced then
+      { Selected shapes prepare their textures just before collection.
+        Register lifetime cleanup even if this scene is only warmed offscreen;
+        do not claim PreparedShapesResources/PreparedRender for the whole scene. }
+      RegisterGLContextClose
+    else
+      PrepareResources([], FTempPrepareParams);
     {$warnings on}
 
     RenderWithShadowMaps;
@@ -1954,7 +2273,7 @@ begin
     SE := TScreenEffectNode(ScreenEffectNodes[I]);
     // Note: TScreenEffectResources.Prepare exits fast if already was done on this shape
     TScreenEffectResources.Prepare(RenderOptions, SE);
-    if TScreenEffectResources.Get(SE).ShaderProgram <> nil then
+    if SE.Enabled and (TScreenEffectResources.Get(SE).ShaderProgram <> nil) then
       Inc(Result);
   end;
 end;
@@ -1973,7 +2292,7 @@ begin
   begin
     SeNode := TScreenEffectNode(ScreenEffectNodes[I]);
     SeNodeRes := TScreenEffectResources.Get(SeNode);
-    if SeNodeRes.ShaderProgram <> nil then
+    if SeNode.Enabled and (SeNodeRes.ShaderProgram <> nil) then
       if Index = 0 then
         Exit(TGLSLProgram(SeNodeRes.ShaderProgram))
       else
@@ -1997,7 +2316,7 @@ begin
   begin
     SeNode := TScreenEffectNode(ScreenEffectNodes[I]);
     SeNodeRes := TScreenEffectResources.Get(SeNode);
-    if (SeNodeRes.ShaderProgram <> nil) and
+    if SeNode.Enabled and (SeNodeRes.ShaderProgram <> nil) and
         SeNode.NeedsDepth then
       Exit(true);
   end;

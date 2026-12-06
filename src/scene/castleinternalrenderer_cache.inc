@@ -49,6 +49,9 @@
     ShapeCaches: array [{ DisableSharedCache } Boolean] of TShapeCacheList;
     ProgramCaches: TShaderProgramCacheList;
 
+    procedure CloseProgramLibrary(Sender: TObject);
+    function FindResidentProgram(const Key: String): TX3DShaderProgram;
+
     function Empty: Boolean;
 
     { If we are empty, and FFreeWhenEmpty, then free self.
@@ -196,6 +199,7 @@ begin
   for B := Low(Boolean) to High(Boolean) do
     ShapeCaches[B] := TShapeCacheList.Create;
   ProgramCaches := TShaderProgramCacheList.Create;
+  ApplicationProperties.OnGLContextCloseObject.Add({$ifdef FPC}@{$endif}CloseProgramLibrary);
 end;
 
 destructor TRendererCache.Destroy;
@@ -213,6 +217,7 @@ destructor TRendererCache.Destroy;
 var
   B: Boolean;
 begin
+  ApplicationProperties.OnGLContextCloseObject.Remove({$ifdef FPC}@{$endif}CloseProgramLibrary);
   if TextureImageCaches <> nil then
   begin
     Assert(TextureImageCaches.Count = 0, 'Some references to texture images still exist' +
@@ -1050,16 +1055,38 @@ begin
       'TRendererCache.Shape_DecReference: no reference found');
 end;
 
+procedure TRendererCache.CloseProgramLibrary(Sender: TObject);
+var I: Integer;
+begin
+  ShaderPreparationContextClosed;
+  for I := ProgramCaches.Count - 1 downto 0 do
+  begin
+    ProgramCaches[I].Resident := False;
+    if ProgramCaches[I].References = 0 then ProgramCaches.Delete(I);
+  end;
+end;
+
+function TRendererCache.FindResidentProgram(const Key: String): TX3DShaderProgram;
+var Entry: TShaderProgramCache;
+begin
+  Result := nil;
+  if Key = '' then Exit;
+  for Entry in ProgramCaches do
+    if Entry.Resident and (Entry.ResidentSourceKey = Key) then
+      Exit(Entry.ShaderProgram);
+end;
+
 function TRendererCache.Program_IncReference(
   Shader: TShader; const ShapeNiceName: string): TShaderProgramCache;
 var
   I: Integer;
+  Reused: TShaderProgramCache;
   PrepareTick, PrepareMs: QWord;
 begin
   for I := 0 to ProgramCaches.Count - 1 do
   begin
     Result := ProgramCaches[I];
-    if Result.Hash = Shader.CodeHash then
+    if Result.MatchesHash(Shader.CodeHash) then
     begin
       Inc(Result.References);
       if LogRendererCache then
@@ -1068,6 +1095,11 @@ begin
     end;
   end;
 
+  { A new light/material combination can appear after the program library
+    has been sealed. An optional rigid draw has an exact ordinary fallback.
+    Decline it before requesting any compile, link or binary load. }
+  if Shader.OptionalRigidInstance and ShaderPreparationStatistics.Sealed then
+    raise EInstanceBatchUnsupported.Create('Rigid instance program is outside the prepared library');
   Result := TShaderProgramCache.Create;
   ProgramCaches.Add(Result);
   Result.References := 1;
@@ -1078,13 +1110,58 @@ begin
   PrepareTick := GetTickCount64;
   try
     Result.ShaderProgram := TX3DGLSLProgram.Create;
-    Shader.LinkProgram(Result.ShaderProgram, ShapeNiceName);
+    Shader.LinkProgram(Result.ShaderProgram, ShapeNiceName, @FindResidentProgram);
+    if Shader.ReusedResidentProgram <> nil then
+    begin
+      Reused := nil;
+      for I := 0 to ProgramCaches.Count - 1 do
+        if ProgramCaches[I].ShaderProgram = Shader.ReusedResidentProgram then
+        begin
+          Reused := ProgramCaches[I];
+          Break;
+        end;
+      Assert(Reused <> nil);
+      Reused.AddHashAlias(Result.Hash);
+      Inc(Reused.References);
+      if GetEnvironmentVariable('REZVIVO_SHADER_DUMP') <> '' then
+        WritelnLog('ShaderLibrary', 'Reused final depth source for shape="%s" hash=%s resident=%s',
+          [ShapeNiceName, Result.Hash.ToString, Reused.Hash.ToString]);
+      { The discarded candidate owns only its empty wrapper. The resident
+        program and its uniform cache keep exactly one owning entry. }
+      ProgramCaches.Remove(Result);
+      Result := Reused;
+      Exit;
+    end;
+    Result.ResidentSourceKey := Shader.ResidentSourceKey;
     {$ifdef CASTLE_CANNOT_CATCH_EXCEPTIONS}
     if Result.ShaderProgram.ErrorOnCompileLink then
       FreeAndNil(Result.ShaderProgram);
     {$endif}
-  except on E: EGLSLError do
+  except
+    on E: EShaderPreparationRequired do begin
+      ProgramCaches.Remove(Result);
+      Result := nil;
+      raise;
+    end;
+    on E: EInstanceBatchUnsupported do begin
+      { Rejecting an opt-in batch must not leave an unlinked program with a
+        matching hash (or an orphan reference) in the normal shader cache. }
+      ProgramCaches.Remove(Result);
+      Result:=nil;
+      raise;
+    end;
+    on E: EGLSLError do
     begin
+      if Shader.InstanceBindingKey<>'' then
+      begin
+        { A generic GLSL fallback cannot consume instance matrices/parameters.
+          Let the batch owner draw the original instances instead. Removing
+          the owning cache entry also destroys the partially linked program;
+          do not cache or compile a second unusable program under this key. }
+        ProgramCaches.Remove(Result);
+        Result:=nil;
+        raise EInstanceBatchUnsupported.Create('Instance shader compile/link: '+E.Message);
+      end;
       FreeAndNil(Result.ShaderProgram);
       { Note: leave Result assigned and Result.Hash set,
         to avoid reinitializing this shader next time. }
@@ -1111,9 +1188,13 @@ begin
   end;
 
   PrepareMs := GetTickCount64 - PrepareTick;
+  Result.Resident := ShaderProgramResidencyEnabled and
+    (Result.ShaderProgram <> nil) and Shader.ProgramIndependentOfNodes and
+    not Result.ShaderProgram.HasBorrowedNodeBindings;
+  if Result.Resident then Result.ShaderProgram.FinalizeLinkedProgram;
   if PrepareMs > 100 then
-    WritelnLog('ResourcePrepare', 'stage=shader_build_or_binary ms=%d shape="%s" hash=%s',
-      [PrepareMs, ShapeNiceName, Result.Hash.ToString]);
+    WritelnLog('ResourcePrepare', 'stage=shader_build_or_binary ms=%d shape="%s" hash=%s instance=%s',
+      [PrepareMs, ShapeNiceName, Result.Hash.ToString, BoolToStr(Shader.InstanceBindingKey<>'',True)]);
 
   if LogRendererCache then
     WritelnLog('++', 'Shader program (hash %s): %d', [Result.Hash.ToString, Result.References]);
@@ -1130,7 +1211,7 @@ begin
       Dec(ProgramCache.References);
       if LogRendererCache then
         WritelnLog('--', 'Shader program (hash %s): %d', [ProgramCache.Hash.ToString, ProgramCache.References]);
-      if ProgramCache.References = 0 then
+      if (ProgramCache.References = 0) and not ProgramCache.Resident then
         ProgramCaches.Delete(I);
       ProgramCache := nil;
       CheckFreeWhenEmpty;
@@ -1168,6 +1249,7 @@ procedure TRendererCache.FreeWhenEmpty(const InstanceToNil: PObject);
 begin
   if Self <> nil then // hack to allow calling on nil instance, like standard Free
   begin
+    CloseProgramLibrary(nil);
     FFreeWhenEmptyInstanceToNil := InstanceToNil;
     FFreeWhenEmpty := true;
     CheckFreeWhenEmpty;

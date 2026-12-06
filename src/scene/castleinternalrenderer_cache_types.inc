@@ -91,7 +91,36 @@
   TVboArrays = array [TVboType] of TGLBuffer;
 
   { Cached shape resources. }
-  TShapeCache = class
+  TShapePoseCache = class(TCastleRenderInstanceCache)
+  private
+    procedure CloseContext(Sender:TObject);
+  public
+    SharedLease:IInterface;
+    SharedBase:Cardinal;
+    SharedRevision,SharedGeneration,SharedGeometry:QWord;
+    PoseVbo:array[0..1]of TGLBuffer;
+    PoseFrame,PoseRevision,SourceGeometryId:QWord;
+    PoseSize:Cardinal;
+    PoseRead:Integer;
+    PoseValid,PosePending:Boolean;
+    constructor Create;override;
+    destructor Destroy;override;
+    procedure ClearPose;
+  end;
+
+  TShapeProfileStreams=class(TCastleRenderInstanceCache)
+  private
+    FLayoutId:QWord;
+    procedure CloseContext(Sender:TObject);
+  public
+    Coordinate,Attribute:TGLBuffer;
+    GeometryId:QWord;
+    constructor Create;override;
+    destructor Destroy;override;
+    procedure Prepare(Data:TCastleRenderVertexData;Arrays:TGeometryArrays;LayoutId:QWord);
+  end;
+
+  TShapeCache = class(TShapePoseCache)
   private
     RenderOptions: TCastleRenderOptions;
     Geometry: TAbstractGeometryNode;
@@ -126,6 +155,9 @@
     { Geometry-only preparation for surface queries. The first normal draw
       replaces the minimal layout through the existing arrays/VBO path. }
     SurfaceQueryOnly: Boolean;
+    GroundUploadPending: Boolean;
+    GroundUploadedBytes: array [TVboType] of Cardinal;
+    GroundUploadCompletedFrame: QWord;
 
     { Monotonic identity of the final GPU index topology. Unlike a GL name
       or object pointer this cannot alias a destroyed/recreated cache. Pose,
@@ -140,29 +172,26 @@
     VboToReload: TVboTypes;
 
     Vbo: TVboArrays;
+    SharedVbo: array [TVboType] of TSharedGeometryStream;
     VboAllocatedUsage: TGLenum;
     VboAllocatedSize: array [TVboType] of Cardinal;
     VboCoordinatePreserveGeometryOrder: Boolean; //< copied from TGeometryArrays.CoordinatePreserveGeometryOrder
 
     Vao: TVertexArrayObject;
 
-    { GPU-only object-space deformation, shared by colour and shadow draws. }
-    PoseVbo: array[0..1] of TGLBuffer;
-    PoseFrame: QWord;
-    PoseRevision: QWord;
-    PoseSize: Cardinal;
-    PoseRead: Integer;
-    PoseValid, PosePending: Boolean;
-    procedure ClearPose;
+    { Source geometry is shared. GPU pose storage belongs to this source in
+      ordinary scenes, or to the spatial instance when using frame packets. }
+    function PoseCache(const Instance:ICastleRenderInstance):TShapePoseCache;
+    function ProfileStreams(Data:TCastleRenderVertexData):TShapeProfileStreams;
     procedure ClearSpatial;
     function PrepareSpatial: Boolean;
 
     { Like TX3DRendererShape.LoadArraysToVbo,
       but takes explicit DynamicGeometry. }
-    procedure LoadArraysToVbo(const DynamicGeometry: boolean);
+    procedure LoadArraysToVbo(const DynamicGeometry: Boolean; const StagedGround: Boolean = False);
     procedure GLContextClose;
   public
-    constructor Create;
+    constructor Create; override;
     destructor Destroy; override;
     procedure InvalidateVertexData(const Changed: TVboTypes);
     { Debug description of this shape cache. }
@@ -175,16 +204,30 @@
 
   TShaderProgramCache = class
   public
+    { Drawn resource combinations, owned by the exact linked program. The
+      context/program lifetime destroys this set; recycled GL handles can
+      never inherit warm status from an earlier program. }
+    WarmLayouts: TStringList;
     { Hash of TShader code when initializing this shader
       by LinkProgram. Used to decide when shader needs to be regenerated,
       and when it can be shared. }
     Hash: TShaderCodeHash;
+    { Several provisional hashes may describe the same final depth source.
+      Aliases refer to this one owner, never to duplicate program wrappers. }
+    HashAliases: array of TShaderCodeHash;
+    ResidentSourceKey: String;
 
     { Actual GLSL program. May be @nil (if it failed to link). }
     ShaderProgram: TX3DGLSLProgram;
 
     References: Cardinal;
 
+    { Context-owned library entry. Shape references may reach zero while the
+      code remains ready for another object using the same material family. }
+    Resident: Boolean;
+
+    function MatchesHash(const Value: TShaderCodeHash): Boolean;
+    procedure AddHashAlias(const Value: TShaderCodeHash);
     destructor Destroy; override;
   end;
 
@@ -197,6 +240,12 @@
 
 var
   LastDeformedTopologyId: QWord = 0;
+  GroundArraysBuildFrame: QWord = High(QWord);
+  {$ifndef OpenGLES}
+  GroundUploadFrame: QWord;
+  GroundUploadRemaining: Cardinal;
+  GroundUploadStarted: Boolean;
+  {$endif}
 
 function NextDeformedTopologyId: QWord;
 begin
@@ -215,6 +264,91 @@ begin
     (GLFeatures.Version_3_1 or GL_ARB_copy_buffer) and
     Assigned(glMultiDrawElements);
   {$endif}
+end;
+
+constructor TShapeProfileStreams.Create;
+begin
+  inherited;
+  ApplicationProperties.OnGLContextCloseObject.Add({$ifdef FPC}@{$endif}CloseContext);
+end;
+destructor TShapeProfileStreams.Destroy;
+begin
+  ApplicationProperties.OnGLContextCloseObject.Remove({$ifdef FPC}@{$endif}CloseContext);
+  CloseContext(nil);inherited;
+end;
+procedure TShapeProfileStreams.CloseContext(Sender:TObject);
+begin FreeBuffer(Coordinate);FreeBuffer(Attribute);FLayoutId:=0 end;
+procedure TShapeProfileStreams.Prepare(Data:TCastleRenderVertexData;Arrays:TGeometryArrays;LayoutId:QWord);
+const ComponentCounts:array[TGeometryAttribType]of Integer=(1,2,3,4,9,16);
+var Coords,Attrs:Pointer;I,J,V:Integer;C,A:PtrUInt;
+begin
+  if(FLayoutId=LayoutId)and(Coordinate<>GLObjectNone)then Exit;
+  if(Arrays=nil)or(Data=nil)then raise EArgumentException.Create('Missing fitted vertex streams');
+  if Arrays.Count=0 then begin CloseContext(nil);Exit end;
+  if Arrays.CoordinatePreserveGeometryOrder then begin
+    if Arrays.Count<>Length(Data.Positions)then
+      raise EArgumentException.Create('Fitted profile changed the vertex topology');
+  end else if(Arrays.SourceCoordinateIndices=nil)or(Arrays.SourceCoordinateIndices.Count<>Arrays.Count)then
+    raise EArgumentException.Create('Missing fitted vertex expansion mapping');
+  if Arrays.HasTangent and(Length(Data.Tangents)<>Length(Data.Positions))then
+    raise EArgumentException.Create('Fitted profile requires authored tangents');
+  for I:=0 to Arrays.Attribs.Count-1 do begin
+    J:=Data.AttributeIndex(Arrays.Attribs[I].Name);
+    if(J>=0)and(Data.Attributes[J].Components<>ComponentCounts[Arrays.Attribs[I].AType])then
+      raise EArgumentException.Create('Fitted attribute type mismatch: '+Arrays.Attribs[I].Name);
+  end;
+  CloseContext(nil);Coords:=nil;Attrs:=nil;
+  try
+  try
+    GetMem(Coords,SizeUInt(Arrays.Count)*Arrays.CoordinateSize);
+    GetMem(Attrs,SizeUInt(Arrays.Count)*Data.AttributeStride);
+    for I:=0 to Arrays.Count-1 do begin
+      V:=I;if not Arrays.CoordinatePreserveGeometryOrder then V:=Arrays.SourceCoordinateIndices[I];
+      if(V<0)or(V>=Length(Data.Positions))then raise EArgumentException.Create('Invalid fitted vertex index');
+      C:=PtrUInt(Coords)+SizeUInt(I)*Arrays.CoordinateSize;
+      PVector3(C)^:=Data.Positions[V];PVector3(C+SizeOf(TVector3))^:=Data.Normals[V];
+      if Arrays.HasTangent then PVector4(C+2*SizeOf(TVector3))^:=Data.Tangents[V];
+      A:=PtrUInt(Attrs)+SizeUInt(I)*Data.AttributeStride;
+      for J:=0 to High(Data.Attributes)do
+        Move(Data.Attributes[J].Values[V*Data.Attributes[J].Components],
+          Pointer(A+Data.Attributes[J].Offset)^,Data.Attributes[J].Components*SizeOf(Single));
+    end;
+    glGenBuffers(1,@Coordinate);RenderContext.BindBuffer[btArray]:=Coordinate;
+    glBufferData(GL_ARRAY_BUFFER,SizeUInt(Arrays.Count)*Arrays.CoordinateSize,Coords,GL_STATIC_DRAW);
+    if Data.AttributeStride>0 then begin
+      glGenBuffers(1,@Attribute);RenderContext.BindBuffer[btArray]:=Attribute;
+      glBufferData(GL_ARRAY_BUFFER,SizeUInt(Arrays.Count)*Data.AttributeStride,Attrs,GL_STATIC_DRAW);
+    end;
+    FLayoutId:=LayoutId;GeometryId:=NextDeformedTopologyId;
+  except CloseContext(nil);raise end;
+  finally FreeMem(Coords);FreeMem(Attrs) end;
+end;
+function TShapeCache.ProfileStreams(Data:TCastleRenderVertexData):TShapeProfileStreams;
+begin
+  Result:=TShapeProfileStreams(Data.ResolveCache(Self,TShapeProfileStreams));
+  Result.Prepare(Data,Arrays,DeformedGeometryId);
+end;
+
+constructor TShapePoseCache.Create;
+begin
+  inherited;
+  ApplicationProperties.OnGLContextCloseObject.Add({$ifdef FPC}@{$endif}CloseContext);
+end;
+destructor TShapePoseCache.Destroy;
+begin
+  ApplicationProperties.OnGLContextCloseObject.Remove({$ifdef FPC}@{$endif}CloseContext);
+  ClearPose;
+  inherited;
+end;
+procedure TShapePoseCache.CloseContext(Sender:TObject);
+begin ClearPose end;
+function TShapeCache.PoseCache(const Instance:ICastleRenderInstance):TShapePoseCache;
+begin
+  if Instance=nil then Exit(Self);
+  Result:=TShapePoseCache(Instance.ResolveCache(Self,TShapePoseCache));
+  if Result.SourceGeometryId<>DeformedGeometryId then begin
+    Result.ClearPose;Result.SourceGeometryId:=DeformedGeometryId;
+  end;
 end;
 
 constructor TShapeCache.Create;
@@ -237,26 +371,30 @@ procedure TShapeCache.GLContextClose;
 var
   I: TVboType;
 begin
+  GroundUploadPending := False;
+  FillChar(GroundUploadedBytes, SizeOf(GroundUploadedBytes), 0);
   DeformedTopologyId := NextDeformedTopologyId;
   DeformedGeometryId := NextDeformedTopologyId;
   FreeAndNil(IndexRangeCulling);
   ClearSpatial;
   ClearPose;
-  if Vbo[vtCoordinate] <> GLObjectNone then
+  for I := Low(I) to High(I) do
   begin
-    for I := Low(I) to High(I) do
-    begin
-      { All Vbo must be zero, or none. }
-      Assert(Vbo[I] <> GLObjectNone);
-      FreeBuffer(Vbo[I]);
-    end;
+      if SharedVbo[I] <> nil then
+      begin
+        ReleaseSharedGeometry(SharedVbo[I]);
+        Vbo[I] := GLObjectNone;
+      end else
+        FreeBuffer(Vbo[I]);
+      VboAllocatedSize[I] := 0;
   end;
 
   FreeAndNil(Vao);
 end;
 
-procedure TShapeCache.ClearPose;
+procedure TShapePoseCache.ClearPose;
 begin
+  SharedLease:=nil;
   FreeBuffer(PoseVbo[0]);
   FreeBuffer(PoseVbo[1]);
   PoseSize := 0;
@@ -268,6 +406,8 @@ end;
 
 procedure TShapeCache.InvalidateVertexData(const Changed: TVboTypes);
 begin
+  GroundUploadPending := False;
+  FillChar(GroundUploadedBytes, SizeOf(GroundUploadedBytes), 0);
   ClearSpatial;
   FreeAndNil(IndexRangeCulling);
   { The old pose cannot be replayed after geometry or weights change. }
@@ -318,10 +458,64 @@ begin
   {$endif}
 end;
 
-procedure TShapeCache.LoadArraysToVbo(const DynamicGeometry: boolean);
+procedure TShapeCache.LoadArraysToVbo(const DynamicGeometry: Boolean; const StagedGround: Boolean);
 var
   DataUsage: TGLenum;
   NewVbos: boolean;
+  GroundTransferred: Boolean;
+
+  {$ifndef OpenGLES}
+  function UploadGroundStream(const Kind: TVboType; const Size: Cardinal;
+    const Data: Pointer): Boolean;
+  var Amount: Cardinal;
+  begin
+    if GroundUploadedBytes[Kind] = Size then Exit(True);
+    if GroundUploadRemaining = 0 then Exit(False);
+    if Vbo[Kind] = GLObjectNone then
+      Vbo[Kind] := glCreateBuffer();
+    glBindBuffer(GL_COPY_WRITE_BUFFER, Vbo[Kind]);
+    if GroundUploadedBytes[Kind] = 0 then
+    begin
+      glBufferData(GL_COPY_WRITE_BUFFER, Size, nil, GL_STATIC_DRAW);
+      VboAllocatedSize[Kind] := Size;
+    end;
+    Amount := Min(Size - GroundUploadedBytes[Kind], GroundUploadRemaining);
+    glBufferSubData(GL_COPY_WRITE_BUFFER, GroundUploadedBytes[Kind], Amount,
+      Pointer(PtrUInt(Data) + GroundUploadedBytes[Kind]));
+    Inc(GroundUploadedBytes[Kind], Amount);
+    Dec(GroundUploadRemaining, Amount);
+    Result := GroundUploadedBytes[Kind] = Size;
+  end;
+
+  function UploadGround: Boolean;
+  const BytesPerFrame = 16 * 1024 * 1024;
+  var PreviousCopyBuffer: GLint; Frame, Started: QWord; Before: Cardinal;
+  begin
+    Frame := TFramesPerSecond.RenderFrameId;
+    if not GroundUploadStarted or (GroundUploadFrame <> Frame) then
+    begin
+      GroundUploadStarted := True;
+      GroundUploadFrame := Frame;
+      GroundUploadRemaining := BytesPerFrame;
+    end;
+    if GroundUploadRemaining = 0 then Exit(False);
+    Before := GroundUploadRemaining;
+    Started := GetTickCount64;
+    glGetIntegerv(GL_COPY_WRITE_BUFFER_BINDING, @PreviousCopyBuffer);
+    try
+      Result :=
+        UploadGroundStream(vtCoordinate, Arrays.Count * Arrays.CoordinateSize, Arrays.CoordinateArray) and
+        UploadGroundStream(vtAttribute, Arrays.Count * Arrays.AttributeSize, Arrays.AttributeArray);
+      if Result and (Arrays.Indexes <> nil) then
+        Result := UploadGroundStream(vtIndex, Arrays.Indexes.Count * SizeOf(TGeometryIndex), Arrays.Indexes.L);
+    finally
+      glBindBuffer(GL_COPY_WRITE_BUFFER, PreviousCopyBuffer);
+    end;
+    if GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE') = '1' then
+      WritelnLog('ResourcePrepare', 'stage=ground_vbo_slice frame=%d bytes=%d ms=%d complete=%d',
+        [Frame, Before - GroundUploadRemaining, GetTickCount64 - Started, Ord(Result)]);
+  end;
+  {$endif}
 
   { Bind Vbo buffer and load data. Updates AllocatedSize.
 
@@ -335,6 +529,8 @@ var
     const Target: TBufferTarget; const Size: Cardinal; const Data: Pointer);
   var
     TargetGL: TGLenum;
+    Shared: TSharedGeometryStream;
+    Detached: Boolean;
   begin
     { It may happen that Data = nil, because Arrays.AttributeSize may be 0
       (some shapes just don't need extra per-vertex attributes).
@@ -349,11 +545,24 @@ var
       weird problems (like unrelated buffers are trashed with garbage).
       Strangely glBufferData doesn't have a problem with Data = nil,
       but we also avoid it. }
-    if Data = nil then
+    { A zero-length list may retain allocated storage. Its pointer is then
+      non-nil although there is no stream to upload (e.g. hidden wardrobe
+      faces). Size, not pointer identity, determines whether it is empty. }
+    if Size = 0 then
     begin
-      Assert(Size = 0);
+      if SharedVbo[VboType] <> nil then
+      begin
+        ReleaseSharedGeometry(SharedVbo[VboType]);
+        Vbo[VboType] := GLObjectNone;
+      end else
+        FreeBuffer(Vbo[VboType]);
+      VboAllocatedSize[VboType] := 0;
+      FreeAndNil(Vao);
+      PoseValid := false;
       Exit;
     end;
+    if Data = nil then
+      raise EArgumentException.Create('Nonempty geometry stream has no data');
 
     if NewVbos or
        (VboType in VboToReload) or
@@ -370,9 +579,46 @@ var
         DeformedTopologyId := NextDeformedTopologyId;
       if VboType = vtCoordinate then
         DeformedGeometryId := NextDeformedTopologyId;
+      if ((RenderOptions.ShareSourceGeometry) or ((not DynamicGeometry) and (Geometry <> nil) and
+        Geometry.MetadataBoolean['castle.sharedSourceGeometry'])) and
+        { A device may choose CPU skinning automatically even when GPU
+          animation was requested. Animated CPU coordinates are mutable;
+          never hash and retain a new source stream on every such frame. }
+        ((State=nil) or (State.Skin=nil) or (State.Skin.InternalMeshCalculation<>mcCpu)) then
+      begin
+        { Only source bytes are interned. The shape's VAO, effect uniforms
+          and transform-feedback result remain private to this instance.
+          Acquire first: a reload of identical bytes can retain the buffer. }
+        Shared := AcquireSharedGeometry(Ord(VboType), Target, Size, Data);
+        if SharedVbo[VboType] <> nil then
+          ReleaseSharedGeometry(SharedVbo[VboType])
+        else
+          FreeBuffer(Vbo[VboType]);
+        SharedVbo[VboType] := Shared;
+        Vbo[VboType] := Shared.Buffer;
+        VboAllocatedSize[VboType] := Size;
+        FreeAndNil(Vao);
+        PoseValid := false;
+        Exit;
+      end;
+      { A mutable/editor path can replace a shared source at any time.
+        Detach before writing, even if this was its last reference. }
+      Detached := SharedVbo[VboType] <> nil;
+      if Detached then
+      begin
+        ReleaseSharedGeometry(SharedVbo[VboType]);
+        Vbo[VboType] := GLObjectNone;
+        FreeAndNil(Vao);
+        PoseValid := false;
+      end;
+      if Vbo[VboType] = GLObjectNone then
+      begin
+        Vbo[VboType] := glCreateBuffer();
+        Detached := true;
+      end;
       RenderContext.BindBuffer[Target] := Vbo[VboType];
       TargetGL := BufferTargetGL[Target];
-      if NewVbos or
+      if NewVbos or Detached or
         (VboAllocatedUsage <> DataUsage) or
         (VboAllocatedSize[VboType] <> Size) then
       begin
@@ -404,11 +650,32 @@ var
   var
     VboType: TVboType;
   begin
+    { Shared streams acquire an existing handle below. Do not allocate and
+      immediately delete three dummy GL objects for every new character. }
+    if RenderOptions.ShareSourceGeometry then Exit;
     for VboType := Low(VboType) to High(VboType) do
       Vbo[VboType] := glCreateBuffer();
   end;
 
 begin
+  GroundTransferred := False;
+  {$ifndef OpenGLES}
+  if StagedGround then
+  begin
+    if not GroundUploadPending then
+    begin
+      { Partial data is never eligible for drawing or contact queries. }
+      GroundUploadPending := True;
+      FillChar(GroundUploadedBytes, SizeOf(GroundUploadedBytes), 0);
+      FreeAndNil(Vao);
+      DeformedTopologyId := NextDeformedTopologyId;
+      DeformedGeometryId := NextDeformedTopologyId;
+    end;
+    if not UploadGround then Exit;
+    GroundTransferred := True;
+    GroundUploadCompletedFrame := TFramesPerSecond.RenderFrameId;
+  end;
+  {$endif}
   { Build from the final arrays, not the source IndexedFaceSet: the arrays
     generator may duplicate/remap vertices for normals or UV seams. Keep
     triangle/index order intact for surface queries. Opted-in shaders must
@@ -472,16 +739,20 @@ begin
 
     VboCoordinatePreserveGeometryOrder := Arrays.CoordinatePreserveGeometryOrder;
 
-    BufferData(vtCoordinate, btArray,
-      Arrays.Count * Arrays.CoordinateSize, Arrays.CoordinateArray);
+    if not GroundTransferred then
+    begin
+      BufferData(vtCoordinate, btArray,
+        Arrays.Count * Arrays.CoordinateSize, Arrays.CoordinateArray);
 
-    BufferData(vtAttribute, btArray,
-      Arrays.Count * Arrays.AttributeSize, Arrays.AttributeArray);
+      BufferData(vtAttribute, btArray,
+        Arrays.Count * Arrays.AttributeSize, Arrays.AttributeArray);
 
-    if Arrays.Indexes <> nil then
-      BufferData(vtIndex, btElementArray,
-        Arrays.Indexes.Count * SizeOf(TGeometryIndex), Arrays.Indexes.L);
-
+      if Arrays.Indexes <> nil then
+        BufferData(vtIndex, btElementArray,
+          Arrays.Indexes.Count * SizeOf(TGeometryIndex), Arrays.Indexes.L)
+      else
+        BufferData(vtIndex, btElementArray, 0, nil);
+    end;
     VboAllocatedUsage := DataUsage;
 
     Arrays.FreeData;
@@ -490,6 +761,7 @@ begin
       Vao := TVertexArrayObject.Create(nil);
   end;
 
+  GroundUploadPending := False;
   VboToReload := [];
 end;
 
@@ -511,8 +783,27 @@ end;
 
 { TShaderProgramCache -------------------------------------------------------- }
 
+function TShaderProgramCache.MatchesHash(const Value: TShaderCodeHash): Boolean;
+var I: Integer;
+begin
+  if Hash = Value then Exit(True);
+  for I := 0 to High(HashAliases) do
+    if HashAliases[I] = Value then Exit(True);
+  Result := False;
+end;
+
+procedure TShaderProgramCache.AddHashAlias(const Value: TShaderCodeHash);
+var I: Integer;
+begin
+  if MatchesHash(Value) then Exit;
+  I := Length(HashAliases);
+  SetLength(HashAliases, I + 1);
+  HashAliases[I] := Value;
+end;
+
 destructor TShaderProgramCache.Destroy;
 begin
+  FreeAndNil(WarmLayouts);
   FreeAndNil(ShaderProgram);
   inherited;
 end;

@@ -179,6 +179,8 @@
   strict private
     ContentsCached: boolean;
     ContentsCache: String;
+    FInternalCodeRevision: QWord;
+    procedure CodeFieldChanged(const Node: TX3DNode; const AField: TX3DField);
     procedure EventUrlReceive(
       const Event: TX3DEvent; const Value: TX3DField; const Time: TX3DTime);
     function GetContents: String;
@@ -197,6 +199,9 @@
 
       Setting this overrides the URL field, to specify only the given shader code. }
     property Contents: String read GetContents write SetContents;
+    { Constant-time cache stamp, including parts not attached to a scene.
+      Numerical uniform updates do not change this stamp. @exclude }
+    property InternalCodeRevision: QWord read FInternalCodeRevision;
 
   {$I auto_generated_node_helpers/x3dnodes_effectpart.inc}
   end;
@@ -549,9 +554,20 @@ end;
 constructor TEffectPartNode.Create(const AX3DName, ABaseUrl: String);
 begin
   inherited;
+  FInternalCodeRevision := 1;
+  InternalAddFieldChangeNotification({$ifdef FPC}@{$endif} CodeFieldChanged);
   AddFunctionality(TUrlFunctionality.Create(Self));
   FdUrl.AddNotification({$ifdef FPC}@{$endif} EventUrlReceive);
   CDataField := FdUrl;
+end;
+
+procedure TEffectPartNode.CodeFieldChanged(const Node: TX3DNode; const AField: TX3DField);
+begin
+  if (AField = FdUrl) or (AField = FdType) then
+  begin
+    Inc(FInternalCodeRevision);
+    if AField = FdUrl then ContentsCached := false;
+  end;
 end;
 
 function TEffectPartNode.GetContents: String;
@@ -1124,6 +1140,13 @@ var
     TangentNode: TTangentNode;
     Weights0: TVector4List;
     Joints0: TInt32List;
+    FixedLayout: Boolean;
+
+    procedure NotifyAnimatedValues(const Field: TX3DMultField);
+    begin
+      if FixedLayout then Field.InternalChangedAnimationValues
+      else Field.Changed;
+    end;
   begin
     if MeshCalculation <> mcCpu then
     begin
@@ -1161,6 +1184,17 @@ var
         CoordNode, NormalNode, TangentNode,
         Weights0, Joints0) then
       Exit;
+    { Only subsequent poses of the same CPU-skinned arrays preserve the
+      resource layout. The first CPU bake, resized arrays and a return to
+      GPU skinning must keep the normal resource invalidation. }
+    FixedLayout := (Shape.Geometry.InternalOriginalCoords <> nil) and
+      (Shape.Geometry.InternalOriginalCoords.Count = Coords.Count) and
+      (((Normals = nil) and (Shape.Geometry.InternalOriginalNormals = nil)) or
+       ((Normals <> nil) and (Shape.Geometry.InternalOriginalNormals <> nil) and
+        (Shape.Geometry.InternalOriginalNormals.Count = Normals.Count))) and
+      (((Tangents = nil) and (Shape.Geometry.InternalOriginalTangents = nil)) or
+       ((Tangents <> nil) and (Shape.Geometry.InternalOriginalTangents <> nil) and
+        (Shape.Geometry.InternalOriginalTangents.Count = Tangents.Count)));
     UpdateGeometryOriginalArrays(Shape.Geometry, Coords, Normals, Tangents);
     SampleSkinAnimation(
       Shape.Geometry.InternalOriginalCoords, Coords,
@@ -1169,17 +1203,18 @@ var
       Joints0, Weights0);
 
     // Call Changed to update the display
-    CoordNode.FdPoint.Changed;
+    NotifyAnimatedValues(CoordNode.FdPoint);
     if NormalNode <> nil then
-      NormalNode.FdVector.Changed;
+      NotifyAnimatedValues(NormalNode.FdVector);
     if TangentNode <> nil then
-      TangentNode.FdVector.Changed;
+      NotifyAnimatedValues(TangentNode.FdVector);
   end;
 
   procedure UpdateJointTexture;
   var
     Width, Height: Cardinal;
     Img: TRGBAlphaFloatImage;
+    CachedImg: TEncodedImage;
   begin
     // make sure InternalJointTexture.FdImage.Value has proper size
     Width := 4;
@@ -1194,32 +1229,37 @@ var
     Assert(Img.Width = Width);
     Assert(Img.Height = Height);
 
+    { Retain the CURRENT palette for a later GL-context recreation, including
+      a paused character whose joints will not change after reopening. The
+      renderer's direct texture update otherwise leaves both CPU images at
+      the first uploaded pose. TPixelTextureNode.LoadTextureData makes a copy,
+      so updating FdImage alone is not sufficient. This is only a joint
+      palette (not the animated mesh); keep the existing fast GPU update and
+      do not issue Changed/reload events on every animation frame. }
+    Move(InternalJointMatrix.L^, Img.RawPixels^, SizeOf(TMatrix4) * FdJoints.Count);
+    if InternalJointTexture.IsTextureLoaded then
+    begin
+      CachedImg := InternalJointTexture.TextureImage;
+      if CachedImg <> Img then
+      begin
+        if (CachedImg is TRGBAlphaFloatImage) and
+           (CachedImg.Width = Width) and (CachedImg.Height = Height) then
+          Move(InternalJointMatrix.L^, TRGBAlphaFloatImage(CachedImg).RawPixels^,
+            SizeOf(TMatrix4) * FdJoints.Count)
+        else
+          InternalJointTexture.IsTextureLoaded := false;
+      end;
+    end;
+
     if InternalJointTexture.InternalRendererResource <> nil then
     begin
       { If we already have data for renderer, then update it fast,
-        sending our data straight to GPU.
-
-        No need to care about updating
-          InternalJointTexture.FdImage.Value,
-          InternalJointTexture.TextureImage,
-          InternalJointTexture.IsTextureLoaded,
-        it doesn't matter if we update the GPU data. }
+        sending our data straight to GPU. CPU recovery images above must
+        remain synchronized even when no later skin update is requested. }
       InternalJointTexture.InternalRendererResource.UpdateTextureContentsRgbaFloat(
         Width, Height, InternalJointMatrix.L);
     end else
     begin
-      { Fill the contents of the texture.
-        Naive approach:
-
-          for I := 0 to FdJoints.Count - 1 do
-            for J := 0 to 3 do
-              Img.PixelPtr(I, J)^ := InternalJointMatrix.L[I].Columns[J];
-
-        But we can do it faster.
-        We have deliberately chosen to encode data in texture in an obvious
-        way to allow to do this by a single Move. }
-      Move(InternalJointMatrix.L^, Img.RawPixels^, SizeOf(TMatrix4) * FdJoints.Count);
-
       { Force recreating InternalJointTexture.TextureImage from
         InternalJointTexture.FdImage.Value }
       InternalJointTexture.IsTextureLoaded := false;

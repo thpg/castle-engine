@@ -34,6 +34,10 @@
     ToEye: TMatrix4;
   end;
 
+  TLightUniformKind = (luPosition, luRadius, luSpotCosCutoff, luBeamWidth,
+    luSpotDirection, luSpotExponent, luSpotCutoff, luAttenuation,
+    luAmbientColor, luColor);
+
   TLightUniforms = class
     class var PreparedHits, PreparedMisses: QWord;
     var
@@ -41,6 +45,8 @@
     PreparedValid, PreparedEnabled, PreparedDiagnostics: Boolean;
     Number: Cardinal;
     ShaderProgram: TGLSLProgram;
+    Handles: array [TLightUniformKind] of TGLSLUniform;
+    AnyActive: Boolean;
 
     { Current values provided to OpenGL(ES) for these uniforms.
 
@@ -65,12 +71,12 @@
     Attenuation: TVector3;
     AmbientColor, Color: TVector3;
 
-    constructor Create;
-    procedure SetUniform(const NamePattern: String;
+    constructor Create(const AProgram: TGLSLProgram; const ANumber: Cardinal);
+    procedure SetUniform(const Kind: TLightUniformKind;
       var CurrentValue: Single; const NewValue: Single); overload;
-    procedure SetUniform(const NamePattern: String;
+    procedure SetUniform(const Kind: TLightUniformKind;
       var CurrentValue: TVector3; const NewValue: TVector3); overload;
-    procedure SetUniform(const NamePattern: String;
+    procedure SetUniform(const Kind: TLightUniformKind;
       var CurrentValue: TVector4; const NewValue: TVector4); overload;
   end;
 
@@ -108,6 +114,7 @@
     RenderingCamera: TRenderingCamera; //< Set this after construction.
     LightingModel: TLightingModel;
     destructor Destroy; override;
+    procedure Reset;
     { Prepare some stuff for Code generation, update Hash for this light shader. }
     procedure Prepare(var Hash: TShaderCodeHash; const LightNumber: Cardinal);
     function Code: TShaderSource;
@@ -125,39 +132,50 @@
 
 { TLightUniforms ------------------------------------------------------- }
 
-constructor TLightUniforms.Create;
+constructor TLightUniforms.Create(const AProgram: TGLSLProgram; const ANumber: Cardinal);
+const Names: array [TLightUniformKind] of String = (
+  'Position', 'Radius', 'SpotCosCutoff', 'BeamWidth', 'SpotDirection',
+  'SpotExponent', 'SpotCutoff', 'Attenuation', 'AmbientColor', 'Color');
+var Kind: TLightUniformKind; Prefix: String;
 begin
-  inherited;
+  inherited Create;
+  Number := ANumber;
+  ShaderProgram := AProgram;
+  Prefix := 'castle_LightSource' + IntToStr(Number);
+  for Kind := Low(Kind) to High(Kind) do begin
+    Handles[Kind] := AProgram.Uniform(Prefix + Names[Kind], umIgnore);
+    AnyActive := AnyActive or (Handles[Kind].Location <> GLUniformLocationNone);
+  end;
   PreparedEnabled := GetEnvironmentVariable('REZVIVO_LEGACY_LIGHT_BINDINGS') <> '1';
   PreparedDiagnostics := GetEnvironmentVariable('REZVIVO_RENDER_DIAGNOSTICS') = '1';
 end;
 
-procedure TLightUniforms.SetUniform(const NamePattern: String;
+procedure TLightUniforms.SetUniform(const Kind: TLightUniformKind;
   var CurrentValue: Single; const NewValue: Single);
 begin
   if CurrentValue <> NewValue then
   begin
-    ShaderProgram.SetUniform(Format(NamePattern, [Number]), NewValue);
+    Handles[Kind].SetValue(NewValue);
     CurrentValue := NewValue;
   end;
 end;
 
-procedure TLightUniforms.SetUniform(const NamePattern: String;
+procedure TLightUniforms.SetUniform(const Kind: TLightUniformKind;
   var CurrentValue: TVector3; const NewValue: TVector3);
 begin
   if not TVector3.PerfectlyEquals(CurrentValue, NewValue) then
   begin
-    ShaderProgram.SetUniform(Format(NamePattern, [Number]), NewValue);
+    Handles[Kind].SetValue(NewValue);
     CurrentValue := NewValue;
   end;
 end;
 
-procedure TLightUniforms.SetUniform(const NamePattern: String;
+procedure TLightUniforms.SetUniform(const Kind: TLightUniformKind;
   var CurrentValue: TVector4; const NewValue: TVector4);
 begin
   if not TVector4.PerfectlyEquals(CurrentValue, NewValue) then
   begin
-    ShaderProgram.SetUniform(Format(NamePattern, [Number]), NewValue);
+    Handles[Kind].SetValue(NewValue);
     CurrentValue := NewValue;
   end;
 end;
@@ -168,6 +186,20 @@ destructor TLightShader.Destroy;
 begin
   FreeAndNil(FCode);
   inherited;
+end;
+
+procedure TLightShader.Reset;
+begin
+  { Reuse only the allocation, never borrowed scene/view state or generated
+    source. A pooled slot may describe a completely different light next draw. }
+  FreeAndNil(FCode);
+  Number := 0;
+  Node := nil;
+  Light := nil;
+  Shader := nil;
+  RenderingCamera := nil;
+  DefinesCount := 0;
+  LightingModel := Low(TLightingModel);
 end;
 
 const
@@ -295,52 +327,67 @@ var
   LiSpot: TSpotLightNode;
   LightToEyeSpace: PMatrix4;
   Key: TPreparedLightKey;
+  ResolvedColor:TVector3;
+  ResolvedIntensity:Single;
+  EffectiveLight:PLightInstance;
+  InstanceLight:TLightInstance;
 begin
+  { Resolve once per linked program/slot, not per shape. A depth or unlit
+    variant may have no builtin light inputs at all. Light effects are still
+    applied by the caller; environment samplers keep their separate binding. }
   if Node is TEnvironmentLightNode then
   begin
     BindEnvironmentTexture(TEnvironmentLightNode(Node).FdDiffuseTexture);
     BindEnvironmentTexture(TEnvironmentLightNode(Node).FdSpecularTexture);
   end;
   while Number >= AProgram.FLightUniformsList.Count do
-  begin
-    Uniforms := TLightUniforms.Create;
-    Uniforms.Number := AProgram.FLightUniformsList.Count;
-    Uniforms.ShaderProgram := AProgram;
-    AProgram.FLightUniformsList.Add(Uniforms);
-  end;
+    AProgram.FLightUniformsList.Add(TLightUniforms.Create(AProgram,
+      AProgram.FLightUniformsList.Count));
   Uniforms := AProgram.FLightUniformsList[Number];
+  if not Uniforms.AnyActive then Exit;
+
+  ResolvedColor:=TSFColor(ResolveInstanceValue(AProgram.InstanceValues,Node.FdColor)).Value;
+  ResolvedIntensity:=TSFFloat(ResolveInstanceValue(AProgram.InstanceValues,Node.FdIntensity)).Value;
+  EffectiveLight:=Light;
+  if(AProgram.InstanceValues<>nil)and(Node is TDirectionalLightNode)then begin
+    InstanceLight:=Light^;
+    InstanceLight.Direction:=InstanceLight.Transform.MultDirection(
+      TSFVec3f(ResolveInstanceValue(AProgram.InstanceValues,TDirectionalLightNode(Node).FdDirection)).Value);
+    if InstanceLight.Direction.LengthSqr>0 then InstanceLight.Direction:=InstanceLight.Direction.Normalize;
+    EffectiveLight:=@InstanceLight;
+  end;
   if Uniforms.PreparedEnabled then
   begin
     FillChar(Key, SizeOf(Key), 0);
-    Key.Color := Node.FdColor.Value;
-    Key.Intensity := Node.FdIntensity.Value;
+    Key.Color := ResolvedColor;
+    Key.Intensity := ResolvedIntensity;
     Key.AmbientIntensity := Node.FdAmbientIntensity.Value;
     if Node is TAbstractPunctualLightNode then
     begin
       Key.Kind := 1;
-      Key.Position := Light^.Position;
-      if Light^.WorldCoordinates then Key.ToEye := RenderingCamera.Matrix
+      Key.Position := EffectiveLight^.Position;
+      if EffectiveLight^.WorldCoordinates then Key.ToEye := RenderingCamera.Matrix
       else Key.ToEye := Shader.SceneModelView;
       if Node is TAbstractPositionalLightNode then
       begin
         Key.Kind := 2;
         LiPos := TAbstractPositionalLightNode(Node);
         Key.HasRadius := LiPos.HasRadius;
-        if Key.HasRadius then Key.Radius := Light^.Radius;
+        if Key.HasRadius then Key.Radius := EffectiveLight^.Radius;
         Key.HasAttenuation := LiPos.HasAttenuation;
         if Key.HasAttenuation then Key.Attenuation := LiPos.FdAttenuation.Value;
         if LiPos is TSpotLightNode_1 then
         begin
           Key.Kind := 3; LiSpot1 := TSpotLightNode_1(Node);
           Key.CosCutoff := LiSpot1.SpotCosCutoff;
-          Key.Direction := Light^.Direction;
+          Key.Direction := EffectiveLight^.Direction;
           Key.Exponent := LiSpot1.SpotExponent;
         end else
         if LiPos is TSpotLightNode then
         begin
           Key.Kind := 4; LiSpot := TSpotLightNode(Node);
           Key.CosCutoff := LiSpot.SpotCosCutoff;
-          Key.Direction := Light^.Direction;
+          Key.Direction := EffectiveLight^.Direction;
           Key.BeamWidth := LiSpot.FdBeamWidth.Value;
           Key.Cutoff := LiSpot.FdCutOffAngle.Value;
         end;
@@ -357,14 +404,14 @@ begin
   end;
 
   { calculate Color3 = light color * light intensity }
-  Color3 := Node.FdColor.Value * Node.FdIntensity.Value;
+  Color3 := ResolvedColor * ResolvedIntensity;
 
   { calculate AmbientColor3 = light color * light ambient intensity }
-  AmbientColor3 := Node.FdColor.Value * Node.FdAmbientIntensity.Value;
+  AmbientColor3 := ResolvedColor * Node.FdAmbientIntensity.Value;
 
   if Node is TAbstractPunctualLightNode then
   begin
-    if Light^.WorldCoordinates then
+    if EffectiveLight^.WorldCoordinates then
       LightToEyeSpace := @RenderingCamera.Matrix
     else
       LightToEyeSpace := @Shader.SceneModelView;
@@ -375,14 +422,14 @@ begin
       for Result and argument, although I didn't manage to "catch it red-handed"
       (it seems that merely adding a check to TGenericMatrix4.Multiply
       about it, disables this optimization, so everything is OK then). }
-    // Position := Light^.Position;
+    // Position := EffectiveLight^.Position;
     // Position := LightToEyeSpace^ * Position;
-    Position := LightToEyeSpace^ * Light^.Position;
+    Position := LightToEyeSpace^ * EffectiveLight^.Position;
 
     { Note that we cut off last component of Node.Position,
       we don't need it. #defines tell the shader whether we deal with directional
       or positional light. }
-    Uniforms.SetUniform('castle_LightSource%dPosition', Uniforms.Position,
+    Uniforms.SetUniform(luPosition, Uniforms.Position,
       Position.XYZ);
 
     if Node is TAbstractPositionalLightNode then
@@ -391,43 +438,43 @@ begin
 
       if LiPos.HasRadius then
       begin
-        Uniforms.SetUniform('castle_LightSource%dRadius', Uniforms.Radius,
-          Approximate3DScale(LightToEyeSpace^) * Light^.Radius);
+        Uniforms.SetUniform(luRadius, Uniforms.Radius,
+          Approximate3DScale(LightToEyeSpace^) * EffectiveLight^.Radius);
       end;
 
       if LiPos is TSpotLightNode_1 then
       begin
         LiSpot1 := TSpotLightNode_1(Node);
-        Uniforms.SetUniform('castle_LightSource%dSpotCosCutoff', Uniforms.SpotCosCutoff,
+        Uniforms.SetUniform(luSpotCosCutoff, Uniforms.SpotCosCutoff,
           LiSpot1.SpotCosCutoff);
-        Uniforms.SetUniform('castle_LightSource%dSpotDirection', Uniforms.SpotDirection,
-          LightToEyeSpace^.MultDirection(Light^.Direction));
-        Uniforms.SetUniform('castle_LightSource%dSpotExponent', Uniforms.SpotExponent,
+        Uniforms.SetUniform(luSpotDirection, Uniforms.SpotDirection,
+          LightToEyeSpace^.MultDirection(EffectiveLight^.Direction));
+        Uniforms.SetUniform(luSpotExponent, Uniforms.SpotExponent,
           LiSpot1.SpotExponent);
       end else
       if LiPos is TSpotLightNode then
       begin
         LiSpot := TSpotLightNode(Node);
-        Uniforms.SetUniform('castle_LightSource%dSpotCosCutoff', Uniforms.SpotCosCutoff,
+        Uniforms.SetUniform(luSpotCosCutoff, Uniforms.SpotCosCutoff,
           LiSpot.SpotCosCutoff);
-        Uniforms.SetUniform('castle_LightSource%dSpotDirection', Uniforms.SpotDirection,
-          LightToEyeSpace^.MultDirection(Light^.Direction));
-        Uniforms.SetUniform('castle_LightSource%dBeamWidth', Uniforms.SpotBeamWidth,
+        Uniforms.SetUniform(luSpotDirection, Uniforms.SpotDirection,
+          LightToEyeSpace^.MultDirection(EffectiveLight^.Direction));
+        Uniforms.SetUniform(luBeamWidth, Uniforms.SpotBeamWidth,
           LiSpot.FdBeamWidth.Value);
-        Uniforms.SetUniform('castle_LightSource%dSpotCutoff', Uniforms.SpotCutoff,
+        Uniforms.SetUniform(luSpotCutoff, Uniforms.SpotCutoff,
           LiSpot.FdCutOffAngle.Value);
       end;
 
       if LiPos.HasAttenuation then
-        Uniforms.SetUniform('castle_LightSource%dAttenuation', Uniforms.Attenuation,
+        Uniforms.SetUniform(luAttenuation, Uniforms.Attenuation,
           LiPos.FdAttenuation.Value);
     end;
   end;
 
   if Node.FdAmbientIntensity.Value <> 0 then
-    Uniforms.SetUniform('castle_LightSource%dAmbientColor', Uniforms.AmbientColor, AmbientColor3);
+    Uniforms.SetUniform(luAmbientColor, Uniforms.AmbientColor, AmbientColor3);
 
-  Uniforms.SetUniform('castle_LightSource%dColor', Uniforms.Color, Color3);
+  Uniforms.SetUniform(luColor, Uniforms.Color, Color3);
 end;
 
 { TLightShaders -------------------------------------------------------------- }

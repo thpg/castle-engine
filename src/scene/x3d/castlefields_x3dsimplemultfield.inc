@@ -35,6 +35,7 @@
       (imagine a milion vertexes in MFVec3f, which is absolutely possible)
       and not cache friendly. }
     FItems: TItemList;
+    FNumericItems: Boolean;
 
     { DefaultValuesCount may have three valid values (for now):
       -1 (means "no default value for this field")
@@ -50,6 +51,7 @@
       CreateUndefined sets DefaultValuesCount to -1. }
     DefaultValuesCount: Integer;
     DefaultValue: TItem;
+    procedure AssignItems(const Source: TItemList);
     function GetItems: TItemList;
     procedure SetItems(const Value: TItemList);
     function GetItemsSafe(Index: Integer): TItem;
@@ -364,6 +366,18 @@ constructor TX3DSimpleMultField{$ifndef FPC} <
 begin
   inherited;
   FItems := TItemList.Create;
+  { Only these exact stock list types contain unmanaged numeric values.
+    Custom generic specializations retain their ordinary assignment contract. }
+  FNumericItems := (FItems.ClassType = TBooleanList) or
+    (FItems.ClassType = TInt32List) or (FItems.ClassType = TSingleList) or
+    (FItems.ClassType = TDoubleList) or (FItems.ClassType = TVector2List) or
+    (FItems.ClassType = TVector3List) or (FItems.ClassType = TVector4List) or
+    (FItems.ClassType = TVector2DoubleList) or
+    (FItems.ClassType = TVector3DoubleList) or
+    (FItems.ClassType = TVector4DoubleList) or
+    (FItems.ClassType = TMatrix3List) or (FItems.ClassType = TMatrix4List) or
+    (FItems.ClassType = TMatrix3DoubleList) or
+    (FItems.ClassType = TMatrix4DoubleList);
   DefaultValuesCount := -1;
 end;
 
@@ -457,9 +471,30 @@ procedure TX3DSimpleMultField{$ifndef FPC} <
     TSingleField;
     TItemList
   > {$endif} .
+  AssignItems(const Source: TItemList);
+begin
+  { TStructList.Assign clears capacity and then appends element by element.
+    Pose/uniform packets normally keep the same length. Retain their storage
+    without changing field metadata, partial blending or Send event dispatch.
+    A notified list must retain its original per-element notifications. }
+  if FNumericItems and not Assigned(FItems.OnNotify) then
+  begin
+    if FItems = Source then Exit;
+    FItems.Count := Source.Count;
+    if Source.Count <> 0 then
+      Move(Source.L^, FItems.L^, PtrUInt(Source.Count) * SizeOf(TItem));
+  end else
+    FItems.Assign(Source);
+end;
+
+procedure TX3DSimpleMultField{$ifndef FPC} <
+    TItem;
+    TSingleField;
+    TItemList
+  > {$endif} .
   SetItems(const Value: TItemList);
 begin
-  TItemList(FItems).Assign(Value);
+  AssignItems(Value);
 end;
 
 procedure TX3DSimpleMultField{$ifndef FPC} <
@@ -476,7 +511,7 @@ begin
       TItemList>{$endif}(Source).DefaultValuesCount;
     DefaultValue       := TX3DSimpleMultField{$ifndef FPC}<TItem, TSingleField,
       TItemList>{$endif}(Source).DefaultValue;
-    Items.Assign(TX3DSimpleMultField{$ifndef FPC}<TItem, TSingleField,
+    AssignItems(TX3DSimpleMultField{$ifndef FPC}<TItem, TSingleField,
       TItemList>{$endif}(Source).Items);
     VRMLFieldAssignCommon(TX3DField(Source));
   end else
@@ -494,7 +529,7 @@ begin
     TItemList>{$endif} then
   begin
     inherited;
-    Items.Assign(TX3DSimpleMultField{$ifndef FPC}<TItem, TSingleField,
+    AssignItems(TX3DSimpleMultField{$ifndef FPC}<TItem, TSingleField,
     TItemList>{$endif}(Source).Items);
   end else
     AssignValueRaiseInvalidClass(Source);
@@ -623,13 +658,13 @@ begin
       TItemList>{$endif}(
       TX3DFieldClass(ClassType).CreateUndefined(ParentNode, false, X3DName));
     try
-      FieldValue.Items.Assign(AValue);
+      FieldValue.AssignItems(AValue);
       Send(FieldValue);
     finally FreeAndNil(FieldValue) end;
   end else
   begin
     ValueFromIsClause := false;
-    Items.Assign(AValue);
+    AssignItems(AValue);
     Changed;
   end;
 end;

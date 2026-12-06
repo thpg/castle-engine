@@ -295,6 +295,8 @@
     @link(TCastleTransform.LocalRender) during normal engine usage.
     But it may be useful for special customized rendering. }
   TRenderParams = class
+    { Immutable values for the current shared graph instance. }
+    InstanceValues: ICastleRenderInstance;
     { Rendering pass number, for internal multi-pass rendering,
       like for shadow volumes. }
     InternalPass: TInternalRenderingPass;
@@ -336,6 +338,9 @@
 
     { Camera information for renderer. }
     RenderingCamera: TRenderingCamera;
+    { Explicit scene-only resource preparation must not traverse custom
+      transform children (vegetation, caches, or simulation render hooks). }
+    InternalRenderSelfOnly:Boolean;
 
     { Are we traversing now only inside parents with MeaningfulParent,
       i.e. outside of TCastleTransformReference.Reference. }

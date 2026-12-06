@@ -46,6 +46,10 @@ type
 const
   DefaultCircleSlices = 32;
 
+{ Allocate the shared 2D program and buffers without drawing. An application
+  with an explicit loading boundary need not wait for the first HUD line. }
+procedure PreparePrimitive2D;
+
 { Draw a rectangle filled with a color.
 
   Like with DrawPrimitive2D:
@@ -325,6 +329,36 @@ end;
 var
   Primitive2DRes: TPrimitive2DResources;
 
+procedure PreparePrimitive2D;
+var P: TGLSLProgram;
+begin
+  if Primitive2DRes = nil then
+    Primitive2DRes := TPrimitive2DResources.Create;
+  if GLFeatures.EnableFixedFunction then Exit;
+  if Primitive2DRes.Prog = nil then
+  begin
+    P := TGLSLProgram.Create;
+    try
+      P.Name := 'DrawPrimitive2D';
+      P.AttachVertexShader({$I primitive_2.vs.inc});
+      P.AttachFragmentShader({$I primitive_2.fs.inc});
+      P.Link;
+      Primitive2DRes.UniformViewportSize := P.Uniform('viewport_size');
+      Primitive2DRes.UniformColor := P.Uniform('color');
+      Primitive2DRes.AttribVertex := P.Attribute('vertex');
+      Primitive2DRes.Prog := P;
+      P := nil;
+    finally P.Free end;
+  end;
+  if Primitive2DRes.Vbo = GLObjectNone then
+  begin
+    Assert(GLFeatures.VertexBufferObject);
+    Primitive2DRes.Vbo := glCreateBuffer();
+  end;
+  if Primitive2DRes.Vao = nil then
+    Primitive2DRes.Vao := TVertexArrayObject.Create(nil);
+end;
+
 procedure DrawPrimitive2D(const Mode: TPrimitiveMode;
   const Points: array of TVector2SmallInt; const Color: TCastleColor;
   const BlendingSourceFactor: TBlendingSourceFactor;
@@ -362,32 +396,7 @@ begin
 
   FrameProfiler.Start(fmDrawPrimitive2D);
 
-  if Primitive2DRes = nil then
-    Primitive2DRes := TPrimitive2DResources.Create;
-
-  if not GLFeatures.EnableFixedFunction then
-  begin
-    if Primitive2DRes.Prog = nil then
-    begin
-      Primitive2DRes.Prog := TGLSLProgram.Create;
-      Primitive2DRes.Prog.AttachVertexShader({$I primitive_2.vs.inc});
-      Primitive2DRes.Prog.AttachFragmentShader({$I primitive_2.fs.inc});
-      Primitive2DRes.Prog.Link;
-
-      Primitive2DRes.UniformViewportSize := Primitive2DRes.Prog.Uniform('viewport_size');
-      Primitive2DRes.UniformColor := Primitive2DRes.Prog.Uniform('color');
-      Primitive2DRes.AttribVertex := Primitive2DRes.Prog.Attribute('vertex');
-    end;
-
-    if Primitive2DRes.Vbo = GLObjectNone then
-    begin
-      Assert(GLFeatures.VertexBufferObject);
-      Primitive2DRes.Vbo := glCreateBuffer();
-    end;
-
-    if Primitive2DRes.Vao = nil then
-      Primitive2DRes.Vao := TVertexArrayObject.Create(nil);
-  end;
+  PreparePrimitive2D;
 
   { apply LineWidth, PointSize.
     Their setters avoid doing anything when they already have the requested

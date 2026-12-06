@@ -51,10 +51,9 @@ const
   DefaultDepthRange = drFar;
 
 var
-  { Experimental opt-in static geometry (metadata castle.staticIndexRangeCulling).
-    Disabled by default: traversal cost can offset saved vertex shader work.
-    Runtime A/B preserves the original VBOs and prepared bounds. }
-  UseStaticIndexRangeCulling: Boolean = False;
+  { Opt-in static geometry (metadata castle.staticIndexRangeCulling).
+    Visible ranges share the original index VBO. }
+  UseStaticIndexRangeCulling: Boolean = True;
   { Optional conservative overdraw experiment. Zero keeps every rejected
     gap; e.g. 512 bridges gaps of at most 512 invisible triangles. }
   StaticIndexCullMergeGapTriangles: Cardinal = 0;

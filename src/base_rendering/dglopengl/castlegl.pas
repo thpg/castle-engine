@@ -305,13 +305,21 @@ type
   PPGLcharARB = ^PGLcharARB;
 
   // GL_VERSION_1_5
+  { OpenGL buffer offsets and sizes are signed pointer-sized values, including
+    on Win64 (where GLint remains 32-bit). Using GLint here also corrupts
+    stack-passed arguments such as glCopyBufferSubData's size, even for small
+    buffers. Keep the older 32-bit Delphi compilers supported. }
+  {$IFDEF DGL_64BIT}
+  GLintptr = Int64;
+  {$ELSE}
   GLintptr = GLint;
+  {$ENDIF}
   PGLintptr = ^GLintptr;
-  GLsizeiptr = GLsizei;
+  GLsizeiptr = GLintptr;
 
   // GL_ARB_vertex_buffer_object
-  GLintptrARB = GLint;
-  GLsizeiptrARB = GLsizei;
+  GLintptrARB = GLintptr;
+  GLsizeiptrARB = GLsizeiptr;
 
   // GL_VERSION_2_0
   GLHandle = Integer;

@@ -19,6 +19,10 @@
 {$ifdef read_interface}
 //type
   TRenderer = class(TComponent)
+  public
+    InstanceValues: ICastleRenderInstance;
+    { Borrowed for one draw; owned by TShapesRenderer's per-pass batch. }
+    InstanceBatch: TObject;
   private
     { For speed, we keep a single instance of TShader,
       instead of creating / destroying an instance at each RenderShape.
@@ -696,7 +700,34 @@ var
   Shader: TShader;
   UseCoverage, RestoreCoverage: Boolean;
   ProfileStarted: TTimerResult;
+  {$ifndef OpenGLES}
+  Ranges: TStaticMeshIndexRanges;
+  ModelView: TMatrix4;
+  {$endif}
 begin
+  if ResourceWarmupActive and not ResourceWarmupRenderAllowed then Exit;
+  {$ifndef OpenGLES}
+  { Test only immutable opted-in geometry with current bounds. The matrices
+    match RenderShapeCreateMeshRenderer exactly, including a reflected view
+    or a shadow projection. A preparing mesh must still reach its upload. }
+  if UseStaticIndexRangeCulling and not ResourceWarmupActive and
+     (InstanceBatch=nil) and (InstanceValues=nil) and (Shape.Cache<>nil) and
+     (Shape.Cache.IndexRangeCulling<>nil) and (Shape.Cache.VboToReload=[]) and
+     (Shape.Cache.Vbo[vtIndex]<>GLObjectNone) then begin
+    Ranges:=Shape.Cache.IndexRangeCulling;
+    if (Ranges.IndexCount<>0) and (Shape.Cache.Arrays<>nil) and
+       (Ranges.IndexCount=Shape.Cache.Arrays.IndexesCount) then begin
+      ModelView:=(RenderingCamera.CurrentMatrix*SceneTransform)*Shape.State.Transformation.Transform;
+      Ranges.SelectView(RenderContext.ProjectionMatrix,ModelView,
+        StaticIndexCullMergeGapTriangles,StaticIndexCullMultiDrawMaxRanges);
+      if Ranges.RangeCount=0 then begin
+        Inc(StaticIndexCullPasses); Inc(StaticIndexCullCandidateIndices,Ranges.IndexCount);
+        Inc(StaticIndexCullTestedNodes,Ranges.TestedNodes);
+        Exit;
+      end;
+    end;
+  end;
+  {$endif}
   if ProfileSharedEffects then ProfileStarted := Timer;
   InitializeFromRenderOptions;
 
@@ -1209,7 +1240,7 @@ begin
   if GLFeatures.EnableFixedFunction then
   begin
     glPushMatrix;
-      glMultMatrix(Shape.State.Transformation.Transform);
+      glMultMatrix(ResolveInstanceTransform(InstanceValues,Shape,Shape.State.Transformation.Transform));
   end;
   {$endif}
 
@@ -1246,7 +1277,7 @@ var
         We'll initialize TCompleteCoordinateRenderer.Arrays later. }
       MeshRenderer := TCompleteCoordinateRenderer.Create(Self, Shape);
       MeshRenderer.ShapeModelView :=
-        Shader.SceneModelView * Shape.State.Transformation.Transform;
+        Shader.SceneModelView * ResolveInstanceTransform(InstanceValues,Shape,Shape.State.Transformation.Transform);
       MeshRenderer.RenderOptions := RenderOptions;
       Shape.BumpMappingAllowed := GeneratorClass.BumpMappingAllowed;
     end;
@@ -1420,10 +1451,12 @@ procedure TRenderer.RenderShapeTextures(const Shape: TX3DRendererShape;
 
   procedure EnableSkinJointTexture(var ABoundTextureUnits: Cardinal; const Shader: TShader);
   var
-    JointTextureNode: TPixelTextureNode;
+    JointTextureNode: TAbstractTextureNode;
     Res: TTextureResource;
     Skin: TSkinNode;
   begin
+    { The instance shader reads this palette from the shared atlas. }
+    if InstanceBatch<>nil then Exit;
     Skin := Shape.State.Skin;
     if (Skin <> nil) and
        (Skin.InternalMeshCalculation = mcGpuTexture) and
@@ -1433,7 +1466,8 @@ procedure TRenderer.RenderShapeTextures(const Shape: TX3DRendererShape;
        (Skin.InternalJointMatrix <> nil) and
        (Skin.InternalJointMatrix.Count = Skin.FdJoints.Count) then
     begin
-      JointTextureNode := Skin.InternalJointTexture;
+      JointTextureNode := TAbstractTextureNode(ResolveInstanceValue(
+        InstanceValues, Skin.InternalJointTexture));
       if JointTextureNode = nil then
       begin
         WritelnWarning('Skin', 'Skin "%s" has InternalMeshCalculation = mcGpuTexture but InternalJointTexture = nil, so we do not have texture to use', [
@@ -1599,28 +1633,34 @@ procedure TRenderer.RenderShapeInside(const Shape: TX3DRendererShape;
     case RenderingCamera.Target of
       rtVarianceShadowMap:
         begin
-          { TODO: If we enable plugs in shadow_map_generate, then we could
-            make shadow maps shader cooperate with skinned animation on shaders,
-            and thus be optimal and also correct with Variance Shadow Maps. }
-          if Shader.NeedsSkinWeightsJoints then
-            WritelnWarning('TODO: rtVarianceShadowMap is not correct togetehr with skinned animation on shaders');
-          if VarianceShadowMapsShaders = nil then
-            VarianceShadowMapsShaders := TCustomShaders.Create(
-              '#define VARIANCE_SHADOW_MAPS' + NL + {$I shadow_map_generate.vs.inc},
-              '#define VARIANCE_SHADOW_MAPS' + NL + {$I shadow_map_generate.fs.inc});
-          MeshRenderer.CustomShaders := VarianceShadowMapsShaders;
+          { Preserve deformation and cutout plugs, then encode the same
+            depth moments in the general builder's final fragment output. }
+          MeshRenderer.CustomShaders:=nil;
+          if (InstanceBatch=nil)and not(Shader.NeedsSkinWeightsJoints or
+            HasVertexEffects(Shape.State.Effects) or
+            ((Shape.State.Appearance<>nil)and
+             HasVertexEffects(Shape.State.Appearance.FdEffects.InternalItems)))then begin
+            if VarianceShadowMapsShaders = nil then
+              VarianceShadowMapsShaders := TCustomShaders.Create(
+                '#define VARIANCE_SHADOW_MAPS' + NL + {$I shadow_map_generate.vs.inc},
+                '#define VARIANCE_SHADOW_MAPS' + NL + {$I shadow_map_generate.fs.inc});
+            MeshRenderer.CustomShaders := VarianceShadowMapsShaders;
+          end;
         end;
       rtShadowMap:
         begin
           { Skinning and vertex effects need their deformation plugs. The
             general shader builder supplies an opaque depth-only variant;
             alpha-tested or custom cutout materials keep the full program.
-            Rigid geometry can use the small shared shadow shader below. }
+            Ordinary rigid geometry can use the small shared shadow shader
+            below. An instance batch needs the generated builder even for a
+            helmet or other rigid part: the small shader has no instance
+            matrices and would reject the character's complete layout. }
           MeshRenderer.CustomShaders := nil;
-          if not (
+          if (InstanceBatch=nil)and not (
             (Shape.State.SkinnedAnimatedShape and
              (Shape.State.Skin.InternalMeshCalculation <> mcCpu)) or
-            (UseFastShadowShaders and
+            ((UseFastShadowShaders or (InstanceValues<>nil)) and
              (HasVertexEffects(Shape.State.Effects) or
               ((Shape.State.Appearance <> nil) and
                HasVertexEffects(Shape.State.Appearance.FdEffects.InternalItems))))
@@ -1661,11 +1701,19 @@ begin
       Shape.Cache := RendererCache.Shape_IncReference(Shape, RenderOptions);
 
     { calculate Shape.Cache.Arrays }
+    if Shape.Cache.GroundUploadPending then
+      Shape.LoadArraysToVbo(True)
+    else
     if Shape.Cache.SurfaceQueryOnly or (Shape.Cache.Arrays = nil) or
        (Shape.Cache.VboToReload <> []) then
     begin
       if Shape.Cache.SurfaceQueryOnly or not FastUpdateArrays(Shape) then
       begin
+        if not Shape.GroundBuffersUploaded then
+        begin
+          if GroundArraysBuildFrame = TFramesPerSecond.RenderFrameId then Exit;
+          GroundArraysBuildFrame := TFramesPerSecond.RenderFrameId;
+        end;
         if Shape.Cache.SurfaceQueryOnly then
           Shape.Cache.InvalidateVertexData(AllVboTypes);
         { REZVIVO: no timers on the normal cached render path. Include the
@@ -1695,7 +1743,7 @@ begin
         { Always after recreating Shape.Cache.Arrays, reload Shape.Cache.Vbo contents.
           This also clears VboToReload. }
         PrepareTick := GetTickCount64;
-        Shape.LoadArraysToVbo;
+        Shape.LoadArraysToVbo(True);
         Shape.Cache.SurfaceQueryOnly := false;
         PrepareMs := GetTickCount64 - PrepareTick;
         if PrepareMs > 100 then
@@ -1703,6 +1751,17 @@ begin
             [PrepareMs, Shape.NiceName, PrepareBytes]);
       end;
     end;
+
+    { Empty indexed shapes legitimately have no coordinate VBO. A core
+      profile rejects nonzero attribute offsets without a buffer bound. }
+    if (Shape.Cache.Arrays.Count = 0) or
+       (Shape.Cache.Arrays.HasIndexes and (Shape.Cache.Arrays.IndexesCount = 0)) then Exit;
+
+    { The preview stays active through the last upload frame. Start drawing
+      the complete detailed ground on the next frame, after publication. }
+    if Shape.Cache.GroundUploadPending or
+       ((Shape.Cache.GroundUploadedBytes[vtCoordinate] <> 0) and
+        (Shape.Cache.GroundUploadCompletedFrame = TFramesPerSecond.RenderFrameId)) then Exit;
 
     if GLFeatures.VertexBufferObject then
     begin
@@ -1713,6 +1772,12 @@ begin
       CoordinateRenderer.Vao := Shape.Cache.Vao;
     end;
 
+    CoordinateRenderer.ProfileData:=nil;CoordinateRenderer.ProfileStreams:=nil;
+    if ResolveInstanceValue(InstanceValues,Shape.Geometry) is TCastleRenderVertexData then begin
+      CoordinateRenderer.ProfileData:=TCastleRenderVertexData(ResolveInstanceValue(InstanceValues,Shape.Geometry));
+      CoordinateRenderer.ProfileStreams:=Shape.Cache.ProfileStreams(CoordinateRenderer.ProfileData);
+      CoordinateRenderer.Vbo[vtCoordinate]:=CoordinateRenderer.ProfileStreams.Coordinate;
+    end;
     CoordinateRenderer.Arrays := Shape.Cache.Arrays;
     CoordinateRenderer.Shader := Shader;
     CoordinateRenderer.BoundTextureUnits := BoundTextureUnits;

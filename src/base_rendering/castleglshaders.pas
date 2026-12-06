@@ -300,6 +300,8 @@ type
 
     // Given stage was attached and compiled by @link(AttachShader).
     HasStage: array [TShaderType] of Boolean;
+    FLinkedProgramFinalized: Boolean;
+    procedure CheckLinkMutable;
 
     {$ifdef CASTLE_COLLECT_SHADER_SOURCE}
     FSource: array [TShaderType] of TStringList;
@@ -321,6 +323,9 @@ type
     procedure GLContextClose;
     procedure OnGlContextClose(Sender: TObject);
   public
+    { Engine-generated desktop variants may require newer core features.
+      Zero preserves the normal compatibility header and existing programs. }
+    InternalMinimumGlslVersion:Integer;
     { Opt in only for programs whose uniforms are written through SetValue.
       Raw glUniform writes must call InvalidateUniformValues first. }
     CacheUniformValues: Boolean;
@@ -389,6 +394,15 @@ type
       const Parts: TStrings); overload;
 
     procedure DetachAllShaders;
+
+    { Finalize a successfully linked, immutable library program. Call only
+      after derived Link initialization and optional binary-cache saving.
+      Releases compiled stage objects and collected sources; the executable,
+      uniform locations/values and transform-feedback interface stay intact.
+      AttachShader, Link, binary reload and feedback-layout changes are then
+      rejected. Other programs remain relinkable until explicitly finalized. }
+    procedure FinalizeLinkedProgram;
+    property LinkedProgramFinalized: Boolean read FLinkedProgramFinalized;
 
     { Specify values to record in transform feedback buffers.
       This must be called before @link(Link) method. }
@@ -706,7 +720,7 @@ function GLSLCacheHeaderSignature: String;
 
 implementation
 
-uses CastleStringUtils, CastleLog, CastleGLVersion, CastleRenderContext,
+uses CastleShaderPreparation, CastleStringUtils, CastleLog, CastleGLVersion, CastleRenderContext,
   CastleInternalGLUtils, CastleApplicationProperties
   {$if defined(FPC) and not defined(OpenGLES)}, MD5{$endif};
 
@@ -864,6 +878,7 @@ var Stream: TFileStream; H: TProgramBinaryHeader; Data: array of Byte;
   Started, ReadStarted, PrepareMs: QWord;
 {$endif}
 begin
+  CheckLinkMutable;
   Result := False;
   {$if defined(FPC) and not defined(OpenGLES)}
   FSaveBinaryRequested := (Key <> '') and ProgramBinarySupported;
@@ -897,6 +912,7 @@ begin
       WritelnLog('ResourcePrepare', 'stage=program_binary_read ms=%d bytes=%d name="%s"',
         [PrepareMs, H.DataLength, Name]);
     Started := GetTickCount64;
+    ShaderBinaryLoadRequested(Name);
     glProgramParameteri(ProgramId, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
     glProgramBinary(ProgramId, H.BinaryFormat, @Data[0], H.DataLength);
     glGetProgramiv(ProgramId, GL_LINK_STATUS, @Linked);
@@ -909,8 +925,10 @@ begin
     if LogShaders and Result then WritelnLog('GLSL binary cache',
       'Loaded %s (%d ms)', [Name, GetTickCount64 - Started]);
   except
-    { Cache permissions/corruption cannot prevent a normal source compile. }
-    Result := False;
+    on E: EShaderPreparationRequired do raise;
+    else
+      { Cache permissions/corruption cannot prevent a normal source compile. }
+      Result := False;
   end;
   {$endif}
 end;
@@ -1649,6 +1667,7 @@ end;
 
 procedure TGLSLProgram.GLContextClose;
 begin
+  FLinkedProgramFinalized := False;
   InvalidateUniformValues;
   { This is called from destructor,
     which may be called if exception is raised from constructor,
@@ -2019,6 +2038,7 @@ var
     TimingStart: QWord;
     {$endif}
   begin
+    ShaderCompilationRequested(Name + ' ' + ShaderTypeName[ShaderType]);
     Result := glCreateShader(AType);
 
     { Call glShaderSource to pass source code S to shader.
@@ -2130,6 +2150,7 @@ const
   GL_GEOMETRY_SHADER = $8DD9;
 var
   ShaderId: TGLShader;
+  {$ifndef OpenGLES}Header:String;VersionAt,VersionEnd,VersionValue:Integer;{$endif}
 begin
   { When shaders not supported, TGLSLProgram does nothing, silently. }
   if not GLFeatures.Shaders then
@@ -2177,6 +2198,23 @@ begin
   { Add #version.
     Done after adding "precision ..." for OpenGLES fragment shader,
     as #version must be earlier. }
+  {$ifndef OpenGLES}
+  if InternalMinimumGlslVersion>0 then begin
+    if not HasLine('#version ',S)then begin
+      Header:=GL31CoreHeader[ShaderType];VersionEnd:=Pos(NL,Header);
+      S:='#version '+IntToStr(InternalMinimumGlslVersion)+
+        Copy(Header,VersionEnd,MaxInt)+S;
+    end else begin
+      VersionAt:=Pos('#version ',S)+Length('#version ');VersionEnd:=VersionAt;
+      while(VersionEnd<=Length(S))and(S[VersionEnd]in['0'..'9'])do Inc(VersionEnd);
+      VersionValue:=StrToIntDef(Copy(S,VersionAt,VersionEnd-VersionAt),0);
+      if VersionValue<InternalMinimumGlslVersion then begin
+        Delete(S,VersionAt,VersionEnd-VersionAt);
+        Insert(IntToStr(InternalMinimumGlslVersion),S,VersionAt);
+      end;
+    end;
+  end;
+  {$endif}
   if InternalUpgradeGlslVersion and
      GLFeatures.
        {$if defined(CASTLE_WEBGL)} VersionWebGL_2
@@ -2189,6 +2227,7 @@ begin
 
   WebGLMoveMainBlockToEnd;
 
+  CheckLinkMutable;
   ShaderId := CreateShader(S);
 
   {$ifdef CASTLE_CANNOT_CATCH_EXCEPTIONS}
@@ -2250,6 +2289,7 @@ var
   VaryingsAnsiPtr: array of PAnsiChar;
   {$endif}
 begin;
+  CheckLinkMutable;
   VaryingLength := Length(Varyings);
   if VaryingLength > 0 then
   begin
@@ -2308,6 +2348,33 @@ begin
   end;
 end;
 
+procedure TGLSLProgram.CheckLinkMutable;
+begin
+  if FLinkedProgramFinalized then
+    raise EGLSLProgramLinkError.Create('Finalized shader program cannot be relinked: ' + Name);
+end;
+
+procedure TGLSLProgram.FinalizeLinkedProgram;
+var
+  Linked: Boolean;
+  {$ifndef CASTLE_WEBGL}
+  LinkedInt: TGLint;
+  {$endif}
+begin
+  if FLinkedProgramFinalized then Exit;
+  if not GLFeatures.Shaders then Exit;
+  {$ifdef CASTLE_WEBGL}
+  Linked := glGetProgramParameter(ProgramId, GL_LINK_STATUS);
+  {$else}
+  glGetProgramiv(ProgramId, GL_LINK_STATUS, @LinkedInt);
+  Linked := LinkedInt = GL_TRUE;
+  {$endif}
+  if not Linked then
+    raise EGLSLProgramLinkError.Create('Cannot finalize an unlinked shader program: ' + Name);
+  DetachAllShaders;
+  FLinkedProgramFinalized := True;
+end;
+
 procedure TGLSLProgram.Link;
 
   { Outputs shader source code, if collected.
@@ -2361,6 +2428,7 @@ var
   TimingStart: QWord;
   {$endif}
 begin
+  CheckLinkMutable;
   InvalidateUniformValues;
   if GLFeatures.Shaders then
   begin
@@ -2389,6 +2457,7 @@ begin
       glProgramParameteri(ProgramId, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
     {$endif}
     PrepareTick := GetTickCount64;
+    ShaderLinkRequested(Name);
     glLinkProgram(ProgramId);
 
     {$ifdef CASTLE_WEBGL}

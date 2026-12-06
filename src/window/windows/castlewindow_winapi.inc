@@ -817,6 +817,8 @@ function TCastleWindow.WindowProc(uMsg: UINT; wParm: WPARAM; lParm: LPARAM): LRE
 
 var
   ForcedProcessingMessage: TForcedProcessingMessageState;
+  TemporaryAlt: Boolean;
+  AltKeyString: String;
 begin
   Result := 0;
 
@@ -863,6 +865,22 @@ begin
       https://github.com/godotengine/godot/blob/6220ead4fa06611918e371e6f51d7b9a3aefe53c/platform/windows/display_server_windows.cpp#L6893 .
     }
     WM_SYSKEYDOWN:
+    begin
+      { Alt+Enter is an application shortcut, unlike the OS-owned Alt+F4,
+        Alt+Tab and Alt+Space. Alt itself normally bypasses Pressed, so
+        supply its modifier only during this dispatch. DoKeyDown retains
+        Enter until key-up, including auto-repeat, without consuming WM_CHAR. }
+      if (wParm = VK_RETURN) and ((lParm and KeyMessageAltDown) <> 0) then
+      begin
+        TemporaryAlt := not Container.Pressed.Keys[keyAlt];
+        if TemporaryAlt then Container.Pressed.KeyDown(keyAlt, '');
+        try
+          DoKeyDown(keyEnter, '');
+        finally
+          if TemporaryAlt then Container.Pressed.KeyUp(keyAlt, AltKeyString);
+        end;
+        Exit;
+      end;
       if (wParm = VK_F4) and
          ((lParm and KeyMessageAltDown) <> 0) and
          Container.PointerLock.Active then
@@ -870,6 +888,18 @@ begin
         DoCloseQuery;
         Exit;
       end;
+    end;
+
+    WM_SYSKEYUP:
+      if wParm = VK_RETURN then
+      begin
+        { When Alt is released first, WM_KEYUP handles Enter instead. }
+        DoKeyUp(keyEnter);
+        Exit;
+      end;
+    WM_SYSCHAR:
+      if (wParm = VK_RETURN) and ((lParm and KeyMessageAltDown) <> 0) then
+        Exit; { TranslateMessage also emits this for Alt+Enter; avoid a beep. }
 
     WM_KEYDOWN: begin Handle_WM_KEYDOWN; Exit end;
     WM_KEYUP: begin Handle_WM_KEYUP; Exit end;

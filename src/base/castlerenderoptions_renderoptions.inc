@@ -30,6 +30,9 @@ type
       transforms and camera changes do not invalidate an object-space pose.
       Not part of the material hash: this never rebuilds shaders. }
     CachedAnimationRevision: QWord;
+    { Opt-in interning of immutable source VBO streams. Independent scenes
+      keep separate poses/uniforms. Set before preparing the scene. }
+    ShareSourceGeometry: Boolean;
   strict private
     type
       TRenderOptionsHash = Int32;
@@ -651,6 +654,7 @@ procedure TCastleRenderOptions.Assign(Source: TPersistent);
 begin
   if Source is TCastleRenderOptions then
   begin
+    ShareSourceGeometry := TCastleRenderOptions(Source).ShareSourceGeometry;
     Lighting := TCastleRenderOptions(Source).Lighting;
     ReceiveSceneLights := TCastleRenderOptions(Source).ReceiveSceneLights;
     ReceiveGlobalLights := TCastleRenderOptions(Source).ReceiveGlobalLights;

@@ -31,6 +31,10 @@ type
       FIndexCount, FSelectedIndexCount, FTestedNodes: Cardinal;
       FMergeGapIndices: Cardinal;
       FFrustum: TFrustum;
+      FProjection, FModelView: TMatrix4;
+      FViewValid: Boolean;
+      FViewGap: Cardinal;
+      FViewMaxRanges: Integer;
       FPositiveCorner: array[TFrustumPlane, 0..2] of Byte;
     procedure AppendRange(const First, Count: Cardinal);
     procedure SelectNode(const Index: Integer; PlaneMask: Byte);
@@ -43,6 +47,8 @@ type
       Returned ranges are ascending, non-overlapping, and triangle-aligned. }
     procedure Select(const Frustum: TFrustum;
       const MergeGapTriangles: Cardinal = 0; const MaxDrawRanges: Integer = 128);
+    procedure SelectView(const Projection, ModelView: TMatrix4;
+      const MergeGapTriangles: Cardinal; const MaxDrawRanges: Integer);
     property IndexCount: Cardinal read FIndexCount;
     property SelectedIndexCount: Cardinal read FSelectedIndexCount;
     property TestedNodes: Cardinal read FTestedNodes;
@@ -56,7 +62,7 @@ type
 
 implementation
 
-uses Math;
+uses Math, SysUtils;
 
 const
   LeafTriangles = 512;
@@ -175,6 +181,7 @@ procedure TStaticMeshIndexRanges.Select(const Frustum: TFrustum;
   const MergeGapTriangles: Cardinal; const MaxDrawRanges: Integer);
 var Plane: TFrustumPlane; Mask: Byte; I: Integer;
 begin
+  FViewValid := False;
   FFrustum := Frustum;
   FMergeGapIndices := Min(MergeGapTriangles, Cardinal(65536)) * 3;
   FRangeCount := 0;
@@ -203,6 +210,19 @@ begin
     FDrawCounts[I] := FRanges[I].Count;
     FDrawOffsets[I] := Pointer(PtrUInt(FRanges[I].First) * SizeOf(TGeometryIndex));
   end;
+end;
+
+procedure TStaticMeshIndexRanges.SelectView(const Projection, ModelView: TMatrix4;
+  const MergeGapTriangles: Cardinal; const MaxDrawRanges: Integer);
+var Frustum: TFrustum;
+begin
+  if FViewValid and (FViewGap=MergeGapTriangles) and (FViewMaxRanges=MaxDrawRanges) and
+     CompareMem(@Projection,@FProjection,SizeOf(TMatrix4)) and
+     CompareMem(@ModelView,@FModelView,SizeOf(TMatrix4)) then Exit;
+  Frustum.Init(Projection,ModelView);
+  Select(Frustum,MergeGapTriangles,MaxDrawRanges);
+  FProjection:=Projection; FModelView:=ModelView;
+  FViewGap:=MergeGapTriangles; FViewMaxRanges:=MaxDrawRanges; FViewValid:=True;
 end;
 
 function TStaticMeshIndexRanges.GetRange(const Index: Integer): TMeshIndexRange;

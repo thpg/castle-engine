@@ -54,7 +54,9 @@
     everything else should go through this class. }
   TScreenEffectResources = class abstract
   public
-    { Prepare renderer resources for given node. }
+    { Prepare renderer resources for given node, including a disabled effect.
+      Enabled selects whether to render a pass, not whether to keep its program.
+      This allows all screen effects to be prepared before entering gameplay. }
     class procedure Prepare(
       const RenderOptions: TCastleRenderOptions;
       const Node: TScreenEffectNode);
@@ -81,7 +83,12 @@ begin
   if Node.InternalRendererResource = nil then
   begin
     RendererResource := TScreenEffectResource.Create(Node);
-    RendererResource.Prepare(RenderOptions);
+    try
+      RendererResource.Prepare(RenderOptions);
+    except
+      RendererResource.Free;
+      raise;
+    end;
     Node.InternalRendererResource := RendererResource;
   end;
 end;
@@ -172,7 +179,9 @@ begin
         but sometimes not...
     }
 
-    if Node.FdEnabled.Value and (not GLFeatures.EnableFixedFunction) then
+    { Disabled effects also need their executable prepared during loading.
+      Rendering checks Enabled separately; toggling it must never compile. }
+    if not GLFeatures.EnableFixedFunction then
     begin
       { make sure that textures inside shaders are prepared }
       PrepareIDeclsList(Node.FdShaders);

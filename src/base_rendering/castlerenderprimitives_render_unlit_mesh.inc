@@ -138,6 +138,11 @@ type
     { By default all zeros, you must set this before any rendering. }
     ModelViewProjection: TMatrix4;
 
+    { Prepare both shared programs without creating a mesh. Call during a
+      loading stage, before occlusion queries or debug primitives may be
+      encountered. StaticGLContextClose releases them with the context. }
+    class procedure PreparePrograms;
+
     constructor Create(const AUseColor: Boolean = true);
     destructor Destroy; override;
 
@@ -206,6 +211,12 @@ begin
   inherited;
 end;
 
+class procedure TCastleRenderUnlitMesh.PreparePrograms;
+begin
+  PrepareShader(False);
+  PrepareShader(True);
+end;
+
 class procedure TCastleRenderUnlitMesh.PrepareShader(const AUseColor: Boolean);
 const
   SimplestVS = {$I simplest.vs.inc};
@@ -223,6 +234,7 @@ begin
     Exit;
 
   Shader := TGLSLProgram.Create;
+  try
   Shader.Name := 'TCastleRenderUnlitMesh:UseColor=' + BoolToStr(AUseColor, true);
   Shader.AttachShader(stVertex, SimplestVS);
 
@@ -243,11 +255,13 @@ begin
 
   Shader.Link;
 
-  Programs[AUseColor].Shader := Shader;
   Programs[AUseColor].AttributeVertex := Shader.Attribute('castle_Vertex');
   Programs[AUseColor].UniformModelViewProjectionMatrix := Shader.Uniform('castle_ModelViewProjectionMatrix');
   if AUseColor then
     Programs[AUseColor].UniformColor := Shader.Uniform('color');
+  Programs[AUseColor].Shader := Shader;
+  Shader := nil;
+  finally Shader.Free end;
 end;
 
 class procedure TCastleRenderUnlitMesh.StaticGLContextClose;

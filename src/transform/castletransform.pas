@@ -31,7 +31,7 @@ uses SysUtils, Classes, Math, Generics.Collections, Contnrs, Kraft,
   CastleRectangles, CastleUtils, CastleTimeUtils, CastleComponentSerialize,
   CastleSoundEngine, CastleTriangles, CastleRenderOptions, CastleProjection,
   CastleUIControls, CastleQuaternions, CastleColors, CastleInternalClassUtils,
-  CastleInternalFileMonitor;
+  CastleInternalFileMonitor, CastleRenderInstance;
 
 {$define read_interface}
 {$I castletransform_physics_layers.inc}
