@@ -313,6 +313,19 @@ procedure ANativeActivity_onCreate(activity: PANativeActivity; savedState: Point
 { Allocate memory for saved state. }
 function AllocateSavedState(const Size: csize_t): Pointer;
 
+{ Acknowledge pending native input during long resource compilation. Called
+  only on the app thread. CGE HandleInput stores touches in QEvents; this does
+  not dispatch UI callbacks, render or update. During a resource wait, native
+  lifecycle handshakes are acknowledged and their scene callbacks deferred. }
+procedure AndroidCollectPendingInput;
+
+{ Resource jobs may wait for a driver while still acknowledging Android.
+  Scene/lifecycle callbacks are deferred to the next event-loop boundary. }
+procedure AndroidBeginResourceWait;
+procedure AndroidEndResourceWait;
+procedure AndroidDispatchDeferredCommands;
+function AndroidDeferredWindowChange: Boolean;
+
 var
   { Singleton instance of PAndroid_App, initialized right before AndroidMain is called. }
   AndroidMainApp: PAndroid_App;
@@ -519,12 +532,87 @@ begin
     AndroidLog(alError, 'NativeAppGlue: Failure reading next input event');
 end;
 
+type
+  TDeferredResourceCommand = record
+    Command: cint8;
+    Window: PANativeWindow;
+  end;
+var
+  ResourceWaitDepth: Integer;
+  DeferredCommands: array of TDeferredResourceCommand;
+  DeferredWindowChange: Boolean;
+
+procedure AndroidBeginResourceWait;
+begin Inc(ResourceWaitDepth) end;
+procedure AndroidEndResourceWait;
+begin Assert(ResourceWaitDepth > 0); Dec(ResourceWaitDepth) end;
+function AndroidDeferredWindowChange: Boolean;
+begin Result := DeferredWindowChange end;
+
+procedure AndroidDispatchDeferredCommands;
+var Commands: array of TDeferredResourceCommand;
+  I: Integer; CurrentWindow: PANativeWindow;
+begin
+  if (ResourceWaitDepth <> 0) or (Length(DeferredCommands) = 0) then Exit;
+  Commands := DeferredCommands; DeferredCommands := nil;
+  DeferredWindowChange := False;
+  CurrentWindow := AndroidMainApp^.window;
+  try
+    for I := 0 to High(Commands) do
+    begin
+      AndroidMainApp^.window := Commands[I].Window;
+      if Assigned(AndroidMainApp^.onAppCmd) then
+        AndroidMainApp^.onAppCmd(AndroidMainApp, Commands[I].Command);
+    end;
+  finally
+    AndroidMainApp^.window := CurrentWindow;
+    for I := 0 to High(Commands) do
+      if Commands[I].Window <> nil then ANativeWindow_release(Commands[I].Window);
+  end;
+end;
+
+procedure AndroidCollectPendingInput;
+var Ident, Events, Count: Integer; Source: Pandroid_poll_source;
+begin
+  if (GetCurrentThreadID <> MainThreadID) or (AndroidMainApp = nil) then Exit;
+  if ResourceWaitDepth > 0 then
+    for Count := 1 to 32 do
+    begin
+      Source := nil;
+      Ident := ALooper_pollAll(0, nil, @Events, @Source);
+      if Ident < 0 then Break;
+      if Source <> nil then Source^.Process(AndroidMainApp, Source);
+    end;
+  if (AndroidMainApp^.inputQueue <> nil) and
+     (AInputQueue_hasEvents(AndroidMainApp^.inputQueue) > 0) then
+    process_input(AndroidMainApp, @AndroidMainApp^.inputPollSource);
+end;
+
 procedure process_cmd(app: Pandroid_app; source: Pandroid_poll_source);
-var cmd: cint8;
+var cmd: cint8; SavedWindow: PANativeWindow; N: Integer;
 begin
     cmd := android_app_read_cmd(app);
+    SavedWindow := app^.window;
+    if (ResourceWaitDepth > 0) and (SavedWindow <> nil) then ANativeWindow_acquire(SavedWindow);
     android_app_pre_exec_cmd(app, cmd);
-    if (app^.onAppCmd <> nil) then app^.onAppCmd(app, cmd);
+    if ResourceWaitDepth > 0 then
+    begin
+      if cmd = APP_CMD_INIT_WINDOW then
+      begin
+        if SavedWindow <> nil then ANativeWindow_release(SavedWindow);
+        SavedWindow := app^.window;
+        if SavedWindow <> nil then ANativeWindow_acquire(SavedWindow);
+      end;
+      { Saving state must acknowledge immediately. During resource creation
+        there is no consistent new UI snapshot; the app persists settings to
+        disk. Never replay SAVE_STATE after Android has consumed its answer. }
+      if cmd <> APP_CMD_SAVE_STATE then
+      begin
+        N := Length(DeferredCommands); SetLength(DeferredCommands, N + 1);
+        DeferredCommands[N].Command := cmd; DeferredCommands[N].Window := SavedWindow;
+        if cmd in [APP_CMD_INIT_WINDOW, APP_CMD_TERM_WINDOW] then DeferredWindowChange := True;
+      end else if SavedWindow <> nil then ANativeWindow_release(SavedWindow);
+    end else if (app^.onAppCmd <> nil) then app^.onAppCmd(app, cmd);
     android_app_post_exec_cmd(app, cmd);
 end;
 

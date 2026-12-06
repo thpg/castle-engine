@@ -64,6 +64,11 @@ end;
 
 procedure TCastleWindow.SwapBuffers;
 begin
+  {$ifdef ANDROID}
+  { A surface can be retired while a shader job is running. Close/reopen it
+    at the next event-loop boundary, never present the retired surface. }
+  if AndroidDeferredWindowChange then Exit;
+  {$endif}
   Assert(not Closed);
   Assert(Context <> nil);
   Context.SwapBuffers;

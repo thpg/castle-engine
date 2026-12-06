@@ -722,7 +722,8 @@ implementation
 
 uses CastleShaderPreparation, CastleStringUtils, CastleLog, CastleGLVersion, CastleRenderContext,
   CastleInternalGLUtils, CastleApplicationProperties
-  {$if defined(FPC) and not defined(OpenGLES)}, MD5{$endif};
+  {$if defined(ANDROID) and defined(FPC)}, CastleAndroidNativeAppGlue, CastleInternalAndroidShaderJobs{$endif}
+  {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}, MD5{$endif};
 
 const
   {$ifdef OpenGLES}
@@ -801,7 +802,7 @@ const
   {$endif}
 
 
-{$if defined(FPC) and not defined(OpenGLES)}
+{$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
 type
   TProgramBinaryHeader = packed record
     Magic, BinaryFormat, DataLength: UInt32;
@@ -817,7 +818,11 @@ begin
     String(PAnsiChar(glGetString(GL_SHADING_LANGUAGE_VERSION)));
   Directory := GetEnvironmentVariable('REZVIVO_TEST_SHADER_CACHE_DIR');
   if Directory = '' then
+    {$ifdef ANDROID}
+    Directory := IncludeTrailingPathDelimiter(String(AndroidMainApp^.Activity^.InternalDataPath)) + 'shader-cache';
+    {$else}
     Directory := IncludeTrailingPathDelimiter(GetAppConfigDir(False)) + 'shader-cache';
+    {$endif}
   Result := IncludeTrailingPathDelimiter(Directory) +
     MD5Print(MD5String(Driver + #0 + Key)) + '.gpb';
 end;
@@ -825,7 +830,7 @@ end;
 function ProgramBinarySupported: Boolean;
 var Count: GLint;
 begin
-  Result := (GL_VERSION_4_1 or GL_ARB_get_program_binary) and
+  Result := {$ifdef OpenGLES} GLVersion.AtLeast(3, 0) {$else} (GL_VERSION_4_1 or GL_ARB_get_program_binary) {$endif} and
     Assigned(glProgramBinary) and Assigned(glGetProgramBinary) and
     Assigned(glProgramParameteri) and (GetEnvironmentVariable('REZVIVO_SHADER_CACHE') <> '0');
   if not Result then Exit;
@@ -859,20 +864,21 @@ end;
 {$endif}
 
 function GLSLCacheHeaderSignature: String;
-{$if defined(FPC) and not defined(OpenGLES)}
+{$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
 var ShaderType: TShaderType;
 {$endif}
 begin
   Result := '';
-  {$if defined(FPC) and not defined(OpenGLES)}
+  {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
   for ShaderType := Low(TShaderType) to High(TShaderType) do
-    Result := Result + ':' + MD5Print(MD5String(GL31CoreHeader[ShaderType]));
+    Result := Result + ':' + MD5Print(MD5String(
+      {$ifdef OpenGLES} GLES30CoreHeader {$else} GL31CoreHeader {$endif}[ShaderType]));
   {$endif}
 end;
 
 function TGLSLProgram.TryLoadBinaryCache(const Key: String): Boolean;
-{$if defined(FPC) and not defined(OpenGLES)}
-var Stream: TFileStream; H: TProgramBinaryHeader; Data: array of Byte;
+{$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
+var Stream: TFileStream; H: TProgramBinaryHeader; Data: TBytes;
   Linked, Count, I: GLint; FileName: String; Formats: array of GLint;
   FormatSupported: Boolean;
   Started, ReadStarted, PrepareMs: QWord;
@@ -880,7 +886,7 @@ var Stream: TFileStream; H: TProgramBinaryHeader; Data: array of Byte;
 begin
   CheckLinkMutable;
   Result := False;
-  {$if defined(FPC) and not defined(OpenGLES)}
+  {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
   FSaveBinaryRequested := (Key <> '') and ProgramBinarySupported;
   if not FSaveBinaryRequested then Exit;
   Inc(BinaryCacheMisses);
@@ -914,12 +920,17 @@ begin
     Started := GetTickCount64;
     ShaderBinaryLoadRequested(Name);
     glProgramParameteri(ProgramId, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
-    glProgramBinary(ProgramId, H.BinaryFormat, @Data[0], H.DataLength);
-    glGetProgramiv(ProgramId, GL_LINK_STATUS, @Linked);
+    {$ifdef ANDROID}
+    if not AndroidShaderJob(asoLoadBinary, ProgramId, Linked, H.BinaryFormat, Data, Name) then
+    {$endif}
+    begin
+      glProgramBinary(ProgramId, H.BinaryFormat, @Data[0], H.DataLength);
+      glGetProgramiv(ProgramId, GL_LINK_STATUS, @Linked);
+    end;
     Result := Linked = GL_TRUE;
     if Result then begin Inc(BinaryCacheHits); Dec(BinaryCacheMisses); end;
     PrepareMs := GetTickCount64 - Started;
-    if PrepareMs > 100 then
+    if (PrepareMs > 100) {$ifdef ANDROID} or Result {$endif} then
       WritelnLog('ResourcePrepare', 'stage=program_binary_load ms=%d bytes=%d format=%d ok=%s name="%s"',
         [PrepareMs, H.DataLength, H.BinaryFormat, BoolToStr(Result, true), Name]);
     if LogShaders and Result then WritelnLog('GLSL binary cache',
@@ -934,15 +945,25 @@ begin
 end;
 
 procedure TGLSLProgram.SaveBinaryCache(const Key: String);
-{$if defined(FPC) and not defined(OpenGLES)}
-var Stream: TFileStream; H: TProgramBinaryHeader; Data: array of Byte;
+{$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
+var Stream: TFileStream; H: TProgramBinaryHeader; Data: TBytes;
   Size, Actual: GLint; FileName, TempName: String;
+  {$ifdef ANDROID} Saved: GLint; {$endif}
 {$endif}
 begin
-  {$if defined(FPC) and not defined(OpenGLES)}
+  {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
   if (Key = '') or not ProgramBinarySupported then Exit;
   TempName := '';
   try
+    {$ifdef ANDROID}
+    Data := nil; H.BinaryFormat := 0;
+    if AndroidShaderJob(asoSaveBinary, ProgramId, Saved, H.BinaryFormat, Data, Name) then
+    begin
+      if Saved <> GL_TRUE then Exit;
+      Actual := Length(Data);
+    end else
+    {$endif}
+    begin
     glGetProgramiv(ProgramId, GL_PROGRAM_BINARY_LENGTH, @Size);
     if GetEnvironmentVariable('REZVIVO_SHADER_DIAGNOSTICS') = '1' then
       WritelnLog('ShaderBinaryProbe', 'bytes=%d name="%s"', [Size, Name]);
@@ -950,6 +971,7 @@ begin
     SetLength(Data, Size);
     glGetProgramBinary(ProgramId, Size, @Actual, @H.BinaryFormat, @Data[0]);
     if (Actual <= 0) or (Actual > Size) then Exit;
+    end;
     H.Magic := $31425047; H.DataLength := Actual;
     H.Digest := MD5Buffer(Data[0], Actual);
     FileName := ProgramBinaryFile(Key);
@@ -2065,6 +2087,10 @@ var
     TimingStart := GetTickCount64;
     {$endif}
     PrepareTick := GetTickCount64;
+    {$if defined(ANDROID) and defined(FPC)}
+    if not AndroidCompileShader(Result, CompiledInt, Name) then
+    begin
+    {$endif}
     try
       glCompileShader(Result);
     except
@@ -2075,7 +2101,13 @@ var
     Compiled := glGetShaderParameter(Result, GL_COMPILE_STATUS);
     {$else}
     glGetShaderiv(Result, GL_COMPILE_STATUS, @CompiledInt);
-    Compiled := CompiledInt = Ord(GL_TRUE);
+    {$endif}
+    {$if defined(ANDROID) and defined(FPC)} end; {$endif}
+    {$ifndef CASTLE_WEBGL} Compiled := CompiledInt = Ord(GL_TRUE); {$endif}
+    {$if defined(ANDROID) and defined(FPC)}
+    { Keep native input acknowledged between shader programs, without
+      reentering the scene/UI while its GL resources are incomplete. }
+    AndroidCollectPendingInput;
     {$endif}
     PrepareMs := GetTickCount64 - PrepareTick;
     if PrepareMs > 100 then
@@ -2420,7 +2452,7 @@ procedure TGLSLProgram.Link;
 
 var
   {$ifndef CASTLE_WEBGL}
-  LinkedInt: TGLuint;
+  LinkedInt: TGLint;
   {$endif}
   Linked: Boolean;
   PrepareTick, PrepareMs: QWord;
@@ -2432,7 +2464,7 @@ begin
   InvalidateUniformValues;
   if GLFeatures.Shaders then
   begin
-    {$if defined(FPC) and not defined(OpenGLES)}
+    {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
     { A binary already linked this program. Still run the virtual Link chain:
       descendants resolve their uniform and attribute locations after inherited. }
     if FSaveBinaryRequested and (ShaderIds.Count = 0) then
@@ -2452,19 +2484,29 @@ begin
     WritelnLog('StartupTiming', Format('link begin program=%d name=%s', [ProgramId, Name]));
     TimingStart := GetTickCount64;
     {$endif}
-    {$if defined(FPC) and not defined(OpenGLES)}
+    {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
     if FSaveBinaryRequested then
       glProgramParameteri(ProgramId, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
     {$endif}
     PrepareTick := GetTickCount64;
     ShaderLinkRequested(Name);
+    {$if defined(ANDROID) and defined(FPC)}
+    if not AndroidLinkProgram(ProgramId, LinkedInt, Name) then
+    begin
+    {$endif}
     glLinkProgram(ProgramId);
 
     {$ifdef CASTLE_WEBGL}
     Linked := glGetProgramParameter(ProgramId, GL_LINK_STATUS);
     {$else}
     glGetProgramiv(ProgramId, GL_LINK_STATUS, @LinkedInt);
-    Linked := LinkedInt = Ord(GL_TRUE);
+    {$endif}
+    {$if defined(ANDROID) and defined(FPC)} end; {$endif}
+    {$ifndef CASTLE_WEBGL} Linked := LinkedInt = Ord(GL_TRUE); {$endif}
+    {$if defined(ANDROID) and defined(FPC)}
+    { Keep native input acknowledged between shader programs, without
+      reentering the scene/UI while its GL resources are incomplete. }
+    AndroidCollectPendingInput;
     {$endif}
     PrepareMs := GetTickCount64 - PrepareTick;
     if PrepareMs > 100 then

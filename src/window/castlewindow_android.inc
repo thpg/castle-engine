@@ -764,6 +764,7 @@ var
   MessageHandlingBegin: TTimerResult;
 begin
   MessageHandlingBegin := Timer;
+  AndroidDispatchDeferredCommands;
   repeat
     { When the window is open: We cannot suspend (wait indefinitely for a message)
       an open window, even when AllowSuspendForInput or WaitForMessage.
@@ -774,7 +775,7 @@ begin
       When the window is closed: We can and should suspend in this case,
       regardless of AllowSuspendForInput or WaitForMessage,
       to not waste battery. }
-    if (MainWindow = nil) or MainWindow.Closed then
+    if ((MainWindow = nil) or MainWindow.Closed) and (QEvents.Count = 0) then
     begin
       WritelnLog('Android', 'Waiting for next event without consuming CPU ticks.');
       Ident := ALooper_pollAll(-1 { wait }, nil, @Events, @Source);
@@ -784,9 +785,7 @@ begin
       { Uncomment it to test loop suspending solution. }
       //WritelnLog('Android', 'Looping...');
     end;
-    if Ident < 0 then Break;
-
-    if Source <> nil then
+    if (Ident >= 0) and (Source <> nil) then
       Source^.Process(AndroidMainApp, Source);
 
     { poll our own events quueue.
@@ -809,6 +808,9 @@ begin
             if not MainWindow.Closed then
               MainWindow.DoMotion   (InputMotion(QEvent.Touch.OldPosition, QEvent.Touch.Position, [buttonLeft], QEvent.FingerIndex));
         end;
+        { OpenContext may have prepared shaders while Android replaced the
+          surface. The open call has now returned; closing is safe here. }
+        AndroidDispatchDeferredCommands;
       end;
 
     // Check if we are exiting.
@@ -821,6 +823,10 @@ begin
         In this case we know it's "false", since we called "Terminate" above. }
       Exit(not Terminated);
     end;
+
+    { Input collected during a resource job still needs dispatching even
+      when the native looper currently has no more events. }
+    if Ident < 0 then Break;
 
   // loop condition avoids being clogged with motion events
   until TimerSeconds(Timer, MessageHandlingBegin) >
