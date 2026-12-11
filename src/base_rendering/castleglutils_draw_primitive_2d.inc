@@ -236,7 +236,7 @@ procedure GLBlendRectangle(const Rect: TRectangle;
   glBlendFunc anyway). }
 procedure GLBlendFunction(
   SourceFactor: TBlendingSourceFactor;
-  DestinationFactor: TBlendingDestinationFactor); deprecated 'use RenderContext.BlendingEnable';
+  DestinationFactor: TBlendingDestinationFactor; const ScreenEmission: Boolean = false); deprecated 'use RenderContext.BlendingEnable';
 
 {$endif read_interface}
 
@@ -748,7 +748,7 @@ end;
 
 procedure GLBlendFunction(
   SourceFactor: TBlendingSourceFactor;
-  DestinationFactor: TBlendingDestinationFactor);
+  DestinationFactor: TBlendingDestinationFactor; const ScreenEmission: Boolean);
 begin
   {$ifndef OpenGLES}
   if not GLFeatures.Version_1_4 then
@@ -771,9 +771,19 @@ begin
   end;
   {$endif}
 
-  glBlendFunc(
-    BlendingSourceFactorToGL[SourceFactor],
-    BlendingDestinationFactorToGL[DestinationFactor]);
+  if ScreenEmission then
+  begin
+    { Opaque draws store inverse emission coverage. A translucent foreground
+      attenuates the light visible through it by its ordinary opacity. }
+    if DestinationFactor = bdOneMinusSrcAlpha then
+      glBlendFuncSeparate(BlendingSourceFactorToGL[SourceFactor], GL_ONE_MINUS_SRC_ALPHA,
+        GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+    else
+      glBlendFuncSeparate(BlendingSourceFactorToGL[SourceFactor],
+        BlendingDestinationFactorToGL[DestinationFactor], GL_ZERO, GL_ONE);
+  end else
+    glBlendFunc(BlendingSourceFactorToGL[SourceFactor],
+      BlendingDestinationFactorToGL[DestinationFactor]);
 end;
 
 {$endif read_implementation}

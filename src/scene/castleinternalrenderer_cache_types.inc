@@ -227,6 +227,7 @@
     Resident: Boolean;
 
     function MatchesHash(const Value: TShaderCodeHash): Boolean;
+    function WarmupKeyPrefix: String;
     procedure AddHashAlias(const Value: TShaderCodeHash);
     destructor Destroy; override;
   end;
@@ -799,6 +800,16 @@ begin
   I := Length(HashAliases);
   SetLength(HashAliases, I + 1);
   HashAliases[I] := Value;
+end;
+
+function TShaderProgramCache.WarmupKeyPrefix:String;
+begin
+  Result:='';
+  if Resident and (ShaderProgram<>nil) and (ShaderProgram.WarmupSourceKey<>'') then
+    if ResidentSourceKey<>'' then
+      { Native depth lookup accepts an identical final source across provisional hashes. }
+      Result:='depth|'+ShaderProgram.WarmupSourceKey+'|'
+    else Result:=ShaderProgram.WarmupSourceKey+'|'+Hash.ToString+'|';
 end;
 
 destructor TShaderProgramCache.Destroy;

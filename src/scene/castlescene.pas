@@ -190,6 +190,8 @@ type
       Render_Params: TRenderParams;
       Render_TestShapeVisibility: TTestShapeVisibility;
       Render_Collector: TShapesCollector;
+      Render_LastGroup, Render_LastParent, Render_HiddenAncestor, Render_HiddenGate: TStaticOcclusionGroup;
+      Render_CheckGroups, Render_GroupHasOpaque: Boolean;
 
     { Collect Shape, adding it to Render_Collector. }
     procedure CollectShape_NoTests(const Shape: TGLShape; const ShapeAlreadyFiltered: Boolean = False);
@@ -951,9 +953,9 @@ procedure TCastleScene.EnsureStaticOcclusionIndex;
 begin
   if FStaticOcclusionIndex = nil then
     FStaticOcclusionIndex := TStaticOcclusionIndex.Create;
-  if not FStaticOcclusionIndex.Matches(InternalAllLodShapesHash, InternalFixedLodSnapshotRevision) then
+  if not FStaticOcclusionIndex.Matches(InternalAllLodShapesHash, InternalRayGeometryRevision) then
     FStaticOcclusionIndex.Build(Shapes.TraverseList(False, False),
-      InternalAllLodShapesHash, InternalFixedLodSnapshotRevision);
+      InternalAllLodShapesHash, InternalRayGeometryRevision);
 end;
 
 function TCastleScene.InternalStaticOcclusionGroup(const Shape: TGLShape): TStaticOcclusionGroup;
@@ -985,6 +987,15 @@ begin
 end;
 
 procedure TCastleScene.CollectShape_NoTests(const Shape: TGLShape; const ShapeAlreadyFiltered: Boolean);
+var Gate, ParentGroup: TStaticOcclusionGroup;
+
+  function HiddenAncestor(G: TStaticOcclusionGroup): TStaticOcclusionGroup;
+  begin
+    if G=nil then Exit(nil);
+    Result:=HiddenAncestor(G.ParentGroup);
+    if (Result=nil) and Render_Collector.ConfirmHiddenGroup(G,Render_Params.Transformation^.Transform) then
+      Result:=G;
+  end;
 
   function SceneTransformDynamic: Boolean;
   begin
@@ -1018,6 +1029,40 @@ begin
   if Shape.Node <> nil then
     Shape.Node.InternalWasVisibleFrameId := TFramesPerSecond.RenderFrameId;
 
+  if Render_CheckGroups then
+  begin
+    if Shape.StaticOcclusionGroup <> Render_LastGroup then
+    begin
+      Render_LastGroup := Shape.StaticOcclusionGroup;
+      Gate:=nil;
+      if (Render_LastGroup<>nil) and Render_LastGroup.WholeObject and
+         (Render_LastGroup.EvaluatedFrame<>TFramesPerSecond.RenderFrameId) then begin
+        ParentGroup:=Render_LastGroup.ParentGroup;
+        if ParentGroup<>Render_LastParent then begin
+          Render_LastParent:=ParentGroup;
+          Render_HiddenAncestor:=HiddenAncestor(ParentGroup);
+        end;
+        Gate:=Render_HiddenAncestor;
+        if (Gate=nil) and Render_Collector.ConfirmHiddenGroup(Render_LastGroup,Render_Params.Transformation^.Transform) then
+          Gate:=Render_LastGroup;
+      end;
+      if Gate<>Render_HiddenGate then Render_GroupHasOpaque:=False;
+      Render_HiddenGate:=Gate;
+    end;
+    if Render_HiddenGate<>nil then
+    begin
+      { Keep an actual opaque draw to renew the query in its ordinary pass.
+        Its result covers glass rendered by the same viewport. A separate
+        transparent collector has its own renderer and retains its entries. }
+      if Render_GroupHasOpaque and ((Render_Collector.DeferredBlending = nil) or
+         (Shape.AlphaChannel <> acBlending)) then
+      begin
+        Inc(StaticEarlyHiddenParts);
+        Exit;
+      end;
+      if Shape.AlphaChannel <> acBlending then Render_GroupHasOpaque := True;
+    end;
+  end;
   Shape.Fog := ShapeFog(Shape, Render_Params.GlobalFog as TFogNode);
 
   Render_Collector.Add(Shape, EffectiveRenderOptions,
@@ -1307,6 +1352,10 @@ begin
     if not ResourceWarmupActive then UpdateVisibilitySensors;
   end;
 
+  Render_CheckGroups := False;
+  Render_LastGroup := nil;
+  Render_LastParent:=nil;Render_HiddenAncestor:=nil;Render_HiddenGate:=nil;
+  Render_GroupHasOpaque:=False;
   Render_Params := Params;
   Render_TestShapeVisibility := TestShapeVisibility;
   Render_Collector := Params.Collector as TShapesCollector;
@@ -1344,6 +1393,9 @@ begin
   if (ActiveShapes <> nil) and (ActiveShapes.Count >= 64) then
   begin
     EnsureStaticOcclusionIndex;
+    Render_CheckGroups := Assigned(Render_Collector.ConfirmHiddenGroup) and SceneOcclusionCulling and not ShadowCatcher and
+      (TransformOptimization <> toDynamic) and (InternalWorldReferences <= 1) and
+      (Params.InstanceValues = nil) and (EffectiveRenderOptions.Mode = rmFull);
     FStaticOcclusionIndex.FilterVisible(ActiveShapes, InternalShapesHash,
       Params.Frustum^, TestShapeVisibility, FilteredShapes,
       { The guards above select ShapePossiblyVisible. With distance culling
@@ -1355,6 +1407,7 @@ begin
     ShapesFilter(Shapes, true, true, false, TestShapeVisibility, FilteredShapes);
   for I := 0 to FilteredShapes.Count - 1 do
     CollectShape_SomeTests(TGLShape(FilteredShapes[I]), GroupFiltered);
+  Render_CheckGroups := False;
 end;
 
 procedure TCastleScene.PrepareResources(

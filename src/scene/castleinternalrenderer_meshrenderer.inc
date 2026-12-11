@@ -197,6 +197,7 @@ begin
   Input := Default(TPoseCacheInput);
   if Renderer.InstanceBatch<>nil then Exit(DecidePoseCache(Input));
   {$ifndef OpenGLES}
+  if (ProgramObject=nil) or not ProgramObject.CachedDeformation then Exit(DecidePoseCache(Input));
   C:=nil;if Shape.Cache<>nil then C:=Shape.Cache.PoseCache(Renderer.InstanceValues);
   if (C <> nil) and (ProgramObject <> nil) then
   begin
@@ -470,6 +471,21 @@ var
       MaterialUnlitExplicit(White);
   end;
 
+  procedure BindSourceCoordinates;
+  begin
+    CurrentMeshShader.AttributeCastle_Vertex.EnableArrayVector3(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Position));
+
+    if Shader.NeedsNormals then
+    begin
+      CurrentMeshShader.AttributeCastle_Normal.EnableArrayVector3(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Normal));
+    end;
+
+    if Arrays.HasTangent then
+    begin
+      CurrentMeshShader.AttributeCastle_Tangent.EnableArrayVector4(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Tangent));
+    end;
+  end;
+
   procedure PrepareCachedPose;
   {$ifndef OpenGLES}
   const PoseStride = 10 * SizeOf(Single);
@@ -502,9 +518,14 @@ var
       finally
         P.InstanceValues := nil;
       end;
+      { The initial attribute layout omitted these only for a ready pose.
+        Rebind the original VBO if shader setup invalidated that decision. }
+      RenderContext.BindBuffer[btArray]:=Vbo[vtCoordinate];
+      BindSourceCoordinates;
       DeformationUniformsSkipped := False;
     end;
-    if P.CachedDeformation then P.SetUniform('castle_DeformationMode', 0);
+    if (not Decision.Enabled or (Shape.Cache=nil)) and P.CachedDeformation then
+      P.SetUniform('castle_DeformationMode',0);
     if Shape.Cache=nil then Exit;
     C:=Shape.Cache.PoseCache(Renderer.InstanceValues);
     { This draw selected the ordinary layout for this instance. Its current
@@ -691,7 +712,7 @@ var
   MultiRangeDraw: Boolean;
   WarmProgram: TShaderProgramCache;
   WarmKeys: TStringList;
-  WarmKey: String;
+  WarmKey,ProgramKey: String;
   {$ifdef REZVIVO_STARTUP_TIMING}
   TimingStart: QWord;
   {$endif}
@@ -719,6 +740,20 @@ begin
           WarmKeys:=WarmProgram.WarmLayouts;
         end;
         WarmKey:=WarmLayoutKey;
+        ProgramKey:='';
+        if WarmKeys<>nil then ProgramKey:=WarmProgram.WarmupKeyPrefix
+        {$ifndef OpenGLES}
+        else if (CustomShaders<>nil)and(CurrentMeshShader=CustomShaders.Shader[Shader.AlphaTest])then begin
+          { The shadow override owns both the executable and its drawn layouts.
+            Reusing its depth layouts avoids one dummy draw per character. }
+          WarmKeys:=CustomShaders.WarmKeys[Shader.AlphaTest];
+          ProgramKey:=CustomShaders.SourceKey[Shader.AlphaTest];
+        end{$endif};
+        if ResourceWarmupCapture<>nil then begin
+          if (ProgramKey='') and (CurrentMeshShader<>nil) then
+            ProgramKey:='!unsupported-'+CurrentMeshShader.ClassName+'|';
+          CaptureWarmupVariant(ProgramKey,WarmKey);
+        end;
         if WarmKeys=nil then
           { Custom/fixed-function fallback is scoped to this loading model.
             It never shares a stale/recycled program address across models. }
@@ -745,26 +780,22 @@ begin
         if CurrentMeshShader.UniformCastle_ModelMatrix.Location <> GLUniformLocationNone then
           CurrentMeshShader.UniformCastle_ModelMatrix.SetValue(
             Shader.SceneTransform * ResolveInstanceTransform(Renderer.InstanceValues,Shape,Shape.State.Transformation.Transform));
+        if (CurrentMeshShader.UniformCastle_ScreenEmission.Location <> GLUniformLocationNone) and
+           (CurrentMeshShader.ScreenEmissionEnabled <> RenderContext.WriteScreenEmission) then
+        begin
+          CurrentMeshShader.ScreenEmissionEnabled := RenderContext.WriteScreenEmission;
+          CurrentMeshShader.UniformCastle_ScreenEmission.SetValue(CurrentMeshShader.ScreenEmissionEnabled);
+        end;
         CurrentMeshShader.UniformCastle_ProjectionMatrix.SetValue(RenderContext.ProjectionMatrix);
         if Shader.NeedsNormals then
           CurrentMeshShader.SetNormalMatrix(ShapeModelView);
 
         FinalizeLightingModel;
 
-        CurrentMeshShader.AttributeCastle_Vertex.EnableArrayVector3(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Position));
+        if not DeformationUniformsSkipped then BindSourceCoordinates;
         TrackAttribute(CurrentMeshShader.AttributeCastle_Vertex);
-
-        if Shader.NeedsNormals then
-        begin
-          CurrentMeshShader.AttributeCastle_Normal.EnableArrayVector3(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Normal));
-          TrackAttribute(CurrentMeshShader.AttributeCastle_Normal);
-        end;
-
-        if Arrays.HasTangent then
-        begin
-          CurrentMeshShader.AttributeCastle_Tangent.EnableArrayVector4(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Tangent));
-          TrackAttribute(CurrentMeshShader.AttributeCastle_Tangent);
-        end;
+        if Shader.NeedsNormals then TrackAttribute(CurrentMeshShader.AttributeCastle_Normal);
+        if Arrays.HasTangent then TrackAttribute(CurrentMeshShader.AttributeCastle_Tangent);
       end else
       begin
         { set fixed-function parameters }

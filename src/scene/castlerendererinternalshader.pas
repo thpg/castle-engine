@@ -63,6 +63,7 @@ type
       Initializing them only once after linking allows the mesh renderer to go fast. }
     UniformCastle_ModelViewMatrix,
     UniformCastle_ModelMatrix,
+    UniformCastle_ScreenEmission,
     UniformCastle_ProjectionMatrix,
     UniformCastle_NormalMatrix,
     UniformCastle_MaterialDiffuseAlpha,
@@ -77,6 +78,7 @@ type
     UniformCastle_GlobalAmbient,
     UniformCastle_UnlitColor: TGLSLUniform;
 
+    ScreenEmissionEnabled: Boolean;
     { Attributes initialized after linking.
       Initializing them only once after linking allows the mesh renderer to go fast. }
     AttributeCastle_Vertex,
@@ -185,6 +187,9 @@ type
     SharedUniformsTextures: TX3DFieldList;
   public
     { Depth variants only observe uniforms that survived shader linking. }
+    { Final source and pre-link bindings of this executable. An empty key
+      disables cross-load certification on unsupported backends. }
+    WarmupSourceKey: String;
     ActiveUniformsOnly: Boolean;
     CachedDeformation: Boolean;
     CachedDeformationReady: Boolean;
@@ -1022,6 +1027,8 @@ begin
 
   UniformCastle_ModelViewMatrix       := Uniform('castle_ModelViewMatrix'      , umIgnore);
   UniformCastle_ModelMatrix           := Uniform('castle_ModelMatrix'          , umIgnore);
+  ScreenEmissionEnabled := false; { uniforms default to zero after linking }
+  UniformCastle_ScreenEmission := Uniform('castle_ScreenEmission', umIgnore);
   UniformCastle_ProjectionMatrix      := Uniform('castle_ProjectionMatrix'     , umIgnore);
   UniformCastle_NormalMatrix          := Uniform('castle_NormalMatrix'         , umIgnore);
   UniformCastle_MaterialDiffuseAlpha  := Uniform('castle_MaterialDiffuseAlpha' , umIgnore);
@@ -1369,6 +1376,7 @@ begin
   if (A=nil) or (B=nil) then Exit(A=B);
   if A.ClassType<>B.ClassType then Exit(False);
   if A.FastEqualsValue(B) then Exit(True);
+  if not (A is TX3DMultField) then Exit(False);
   if A is TMFFloat then
     Exit(SameBytes(TMFFloat(A).Items.L,TMFFloat(B).Items.L,
       TMFFloat(A).Items.Count,TMFFloat(B).Items.Count,SizeOf(Single)));
@@ -2905,6 +2913,10 @@ begin
       for CachePart := 0 to Source[ShaderType].Count - 1 do
         CacheKey := CacheKey + ':' + MD5Print(MD5String(Source[ShaderType][CachePart]));
     end;
+    AProgram.WarmupSourceKey:=MD5Print(MD5String(CacheKey+
+      ':batch'+IntToStr(Ord(AProgram.InstanceBatchProgram))+
+      ':capture'+IntToStr(Ord(AProgram.CachedDeformation and not AProgram.CachedDeformationReady and not AProgram.CachedDeformationFused))+
+      ':padded'+IntToStr(Ord(InstanceBindingKey<>''))));
     {$endif}
     LoadedBinary := AProgram.TryLoadBinaryCache(CacheKey);
     {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}

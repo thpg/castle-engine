@@ -6,6 +6,7 @@ unit CastleComputeProgramCache;
 {$endif}
 
 interface
+uses Classes;
 
 { The GL context owns the returned program. Callers own only their independent
   buffers, profile rows and dispatch arguments; they MUST NOT delete the program.
@@ -15,13 +16,15 @@ function AcquireComputeProgram(const Source, Owner: AnsiString): Cardinal;
   frames. On drivers without asynchronous status a single program can block. }
 function PrepareComputeProgram(const Source, Owner: AnsiString): Boolean;
 
+procedure CollectReadyComputeKeys(Destination:TStrings);
 implementation
 
-uses Classes, SysUtils, CastleApplicationProperties, CastleRenderContext, CastleShaderPreparation
+uses {$ifdef FPC}MD5,{$endif} SysUtils, CastleApplicationProperties, CastleRenderContext, CastleShaderPreparation
   {$ifndef NO_DESKTOP_COMPUTE}, CastleGL{$endif};
 
 type
   TComputeEntry = record
+    Digest:AnsiString;
     Source: AnsiString;
     Context: TObject;
     ProgramId, PendingShader: Cardinal;
@@ -157,6 +160,18 @@ end;
 function PrepareComputeProgram(const Source, Owner: AnsiString): Boolean;
 begin
   Result:=Cache.Acquire(Source,Owner,False)<>0;
+end;
+
+procedure CollectReadyComputeKeys(Destination:TStrings);
+var I:Integer;
+begin
+  {$ifdef FPC}
+  for I:=0 to High(Cache.Entries) do
+    with Cache.Entries[I] do if (Context=RenderContext) and (ProgramId<>0) and (PendingShader=0) then begin
+      if Digest='' then Digest:='compute|'+MD5Print(MD5String(Source));
+      Destination.Add(Digest);
+    end;
+  {$endif}
 end;
 
 initialization

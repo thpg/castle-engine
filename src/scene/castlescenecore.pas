@@ -550,6 +550,9 @@ type
     FShapesHash: TShapesHash;
     FAllLodShapesHash: TShapesHash;
     FSnapshotIdentity, FSnapshotRevision, FFixedLodSnapshotRevision: QWord;
+    FViewLightingChanges: QWord;
+    function GetInternalRayGeometryRevision: QWord;
+  private
 
     FExposeTransforms: TStrings;
     FExposedTransforms: TExposedTransformList;
@@ -2179,6 +2182,10 @@ type
       selection does not change that list; real geometry, Switch, visibility,
       transforms and material dependencies still invalidate it. }
     property InternalFixedLodSnapshotRevision: QWord read FFixedLodSnapshotRevision;
+    { Fixed-LOD geometry/material snapshot with view lighting supplied externally.
+      Explicit snapshot dependencies and geometry changed through routes still
+      advance this revision. Other consumers keep the full snapshot revision. }
+    property InternalRayGeometryRevision: QWord read GetInternalRayGeometryRevision;
 
     { Load again the model from current URL.
       This makes sense to be used when underlying file on disk
@@ -5283,6 +5290,17 @@ begin
   begin
     Inc(FSnapshotRevision);
     Inc(FFixedLodSnapshotRevision);
+    { Ray meshes use diffuse/base color for these two lit materials. Unlit
+      materials use emission as their main color and keep the full revision. }
+    if not Field.InternalSnapshotDependency and
+      (((ANode is TDirectionalLightNode) and
+       ((Field=TDirectionalLightNode(ANode).FdDirection) or
+        (Field=TDirectionalLightNode(ANode).FdColor) or
+        (Field=TDirectionalLightNode(ANode).FdIntensity) or
+        (Field=TDirectionalLightNode(ANode).FdAmbientIntensity))) or
+       (((ANode is TMaterialNode) or (ANode is TPhysicalMaterialNode)) and
+        (Field=TAbstractOneSidedMaterialNode(ANode).FdEmissiveColor))) then
+      Inc(FViewLightingChanges);
   end;
 
   { Optimize Change = chNone case: no need even for Begin/EndChangesSchedule }
@@ -5333,6 +5351,11 @@ begin
       else ;
     end;
   finally EndChangesSchedule end;
+end;
+
+function TCastleSceneCore.GetInternalRayGeometryRevision: QWord;
+begin
+  Result:=FFixedLodSnapshotRevision-FViewLightingChanges;
 end;
 
 procedure TCastleSceneCore.InternalGeometryChanged(const Changes: TGeometryChanges;

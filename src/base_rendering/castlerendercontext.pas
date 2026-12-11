@@ -129,6 +129,7 @@ type
       FBlendingSourceFactor: TBlendingSourceFactor;
       FBlendingDestinationFactor: TBlendingDestinationFactor;
       FBlendingEnabled: Boolean;
+      FScreenEmissionTarget: Boolean;
       FFixedFunctionAlphaTest: Boolean;
       FFixedFunctionAlphaCutoff: Single;
       FFixedFunctionLighting: boolean;
@@ -138,6 +139,8 @@ type
 
     procedure SetLineWidth(const Value: Single);
     procedure SetPointSize(const Value: Single);
+    procedure SetScreenEmissionTarget(const Value: Boolean);
+    procedure ApplyBlendFactors;
     procedure SetGlobalAmbient(const Value: TCastleColorRGB);
     procedure WarnContextNotCurrent;
     procedure SetProjectionMatrix(const Value: TMatrix4);
@@ -331,6 +334,10 @@ type
       const SourceFactor: TBlendingSourceFactor = bsSrcAlpha;
       const DestinationFactor: TBlendingDestinationFactor = bdOneMinusSrcAlpha);
     procedure BlendingDisable;
+    { An opaque screen surface can store remaining non-emissive coverage in
+      its alpha channel. Transparent draws still use their actual opacity. }
+    property ScreenEmissionTarget: Boolean read FScreenEmissionTarget write SetScreenEmissionTarget;
+    function WriteScreenEmission: Boolean;
 
     { Enable alpha test with old/buggy OpenGL implementations that use deprecated fixed-function pipeline.
       This is simply ignored on modern GPUs when "not GLFeatures.EnableFixedFunction". }
@@ -462,7 +469,8 @@ begin
      not TVector4.PerfectlyEquals(FClearColor, ClearColor) then
   begin
     FClearColor := ClearColor;
-    glClearColor(FClearColor.X, FClearColor.Y, FClearColor.Z, FClearColor.W);
+    if FScreenEmissionTarget then glClearColor(FClearColor.X, FClearColor.Y, FClearColor.Z, 1)
+    else glClearColor(FClearColor.X, FClearColor.Y, FClearColor.Z, FClearColor.W);
   end;
   Mask := 0;
   for B in Buffers do
@@ -797,6 +805,27 @@ begin
   Result := GLFeatures.AlphaBits > 0;
 end;
 
+procedure TRenderContext.ApplyBlendFactors;
+begin
+  {$warnings off}
+  GLBlendFunction(FBlendingSourceFactor, FBlendingDestinationFactor, FScreenEmissionTarget);
+  {$warnings on}
+end;
+
+function TRenderContext.WriteScreenEmission: Boolean;
+begin
+  Result := FScreenEmissionTarget and not FBlendingEnabled;
+end;
+
+procedure TRenderContext.SetScreenEmissionTarget(const Value: Boolean);
+begin
+  if FScreenEmissionTarget = Value then Exit;
+  FScreenEmissionTarget := Value;
+  ApplyBlendFactors;
+  if Value then glClearColor(FClearColor.X, FClearColor.Y, FClearColor.Z, 1)
+  else glClearColor(FClearColor.X, FClearColor.Y, FClearColor.Z, FClearColor.W);
+end;
+
 procedure TRenderContext.BlendingEnable(
   const SourceFactor: TBlendingSourceFactor = bsSrcAlpha;
   const DestinationFactor: TBlendingDestinationFactor = bdOneMinusSrcAlpha);
@@ -813,7 +842,7 @@ begin
     FBlendingSourceFactor := SourceFactor;
     FBlendingDestinationFactor := DestinationFactor;
     {$warnings off} // using deprecated routine that should be internal here
-    GLBlendFunction(SourceFactor, DestinationFactor);
+    ApplyBlendFactors;
     {$warnings on}
   end;
 end;

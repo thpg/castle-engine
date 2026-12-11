@@ -48,6 +48,7 @@
     TextureDepthOrFloatCaches: TTextureDepthOrFloatCacheList;
     ShapeCaches: array [{ DisableSharedCache } Boolean] of TShapeCacheList;
     ProgramCaches: TShaderProgramCacheList;
+    FCustomWarmups:TList;
 
     procedure CloseProgramLibrary(Sender: TObject);
     function FindResidentProgram(const Key: String): TX3DShaderProgram;
@@ -151,6 +152,10 @@
     constructor Create;
     destructor Destroy; override;
 
+    { Only currently resident programs and layouts actually submitted in this
+      context can certify a representative from an earlier loading pass. }
+    procedure CollectResidentWarmupKeys(Destination:TStrings);
+
     { Shape cache. We return TShapeCache, either taking an existing
       instance from cache or creating and adding a new one.
       Caller is responsible for checking are Arrays / Vbo zero and
@@ -199,6 +204,7 @@ begin
   for B := Low(Boolean) to High(Boolean) do
     ShapeCaches[B] := TShapeCacheList.Create;
   ProgramCaches := TShaderProgramCacheList.Create;
+  FCustomWarmups:=TList.Create;
   ApplicationProperties.OnGLContextCloseObject.Add({$ifdef FPC}@{$endif}CloseProgramLibrary);
 end;
 
@@ -218,6 +224,7 @@ var
   B: Boolean;
 begin
   ApplicationProperties.OnGLContextCloseObject.Remove({$ifdef FPC}@{$endif}CloseProgramLibrary);
+  FreeAndNil(FCustomWarmups);
   if TextureImageCaches <> nil then
   begin
     Assert(TextureImageCaches.Count = 0, 'Some references to texture images still exist' +
@@ -1059,10 +1066,33 @@ procedure TRendererCache.CloseProgramLibrary(Sender: TObject);
 var I: Integer;
 begin
   ShaderPreparationContextClosed;
+  for I:=0 to FCustomWarmups.Count-1 do begin
+    TCustomShaders(FCustomWarmups[I]).WarmKeys[False].Clear;
+    TCustomShaders(FCustomWarmups[I]).WarmKeys[True].Clear;
+  end;
   for I := ProgramCaches.Count - 1 downto 0 do
   begin
     ProgramCaches[I].Resident := False;
     if ProgramCaches[I].References = 0 then ProgramCaches.Delete(I);
+  end;
+end;
+
+procedure TRendererCache.CollectResidentWarmupKeys(Destination:TStrings);
+var I,J:Integer;Entry:TShaderProgramCache;Prefix:String;Custom:TCustomShaders;Alpha:Boolean;
+begin
+  if ProgramCaches=nil then Exit;
+  for I:=0 to FCustomWarmups.Count-1 do begin
+    Custom:=TCustomShaders(FCustomWarmups[I]);
+    for Alpha:=False to True do if Custom.SourceKey[Alpha]<>'' then
+      for J:=0 to Custom.WarmKeys[Alpha].Count-1 do
+        Destination.Add(Custom.SourceKey[Alpha]+Custom.WarmKeys[Alpha][J]);
+  end;
+  for I:=0 to ProgramCaches.Count-1 do begin
+    Entry:=ProgramCaches[I];
+    if Entry.WarmLayouts=nil then Continue;
+    Prefix:=Entry.WarmupKeyPrefix;
+    if Prefix<>'' then for J:=0 to Entry.WarmLayouts.Count-1 do
+      Destination.Add(Prefix+Entry.WarmLayouts[J]);
   end;
 end;
 

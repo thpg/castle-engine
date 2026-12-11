@@ -200,7 +200,7 @@ type
 implementation
 
 
-uses Math,
+uses Math, {$ifdef FPC} MD5, {$endif}
   CastleStringUtils, CastleGLVersion, CastleLog, CastleInternalGLCubeMaps,
   X3DCameraUtils, CastleProjection, CastleRectangles, CastleTriangles,
   CastleCameras, CastleSceneInternalShape, CastleApplicationProperties,

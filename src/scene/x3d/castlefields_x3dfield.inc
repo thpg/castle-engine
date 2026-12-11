@@ -88,6 +88,7 @@
     FValueFromIsClause: boolean;
     FExposedEventsLinked: boolean;
     FInternalSnapshotDependency: boolean;
+    FInternalRenderPassUniform: boolean;
     FResetValue: TX3DField;
 
     procedure SetExposed(Value: boolean);
@@ -232,6 +233,11 @@
       must leave this false. Preserved by a field copy, not by AssignValue. }
     property InternalSnapshotDependency: Boolean
       read FInternalSnapshotDependency write FInternalSnapshotDependency;
+
+    { A uniform supplied for the whole render pass. Keep it in the shared
+      shader even when the surrounding effect has per-instance parameters. }
+    property InternalRenderPassUniform: Boolean
+      read FInternalRenderPassUniform write FInternalRenderPassUniform;
 
     { Main constructor that initializes field when default value is not known.
 
@@ -991,6 +997,7 @@ begin
 
   ValueFromIsClause := Source.ValueFromIsClause;
   InternalSnapshotDependency := Source.InternalSnapshotDependency;
+  InternalRenderPassUniform := Source.InternalRenderPassUniform;
 
   Exposed := Source.Exposed;
   Assert(Exposed = (ExposedEvents[false] <> nil));

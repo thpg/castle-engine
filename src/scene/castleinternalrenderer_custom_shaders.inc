@@ -20,6 +20,8 @@
     the default shaders. }
   TCustomShaders = class
     Shader: array [{ alpha test} Boolean] of TX3DShaderProgramBase;
+    WarmKeys: array[Boolean] of TStringList;
+    SourceKey: array[Boolean] of String;
     constructor Create(const VertexCode, FragmentCode: String);
     destructor Destroy; override;
   end;
@@ -41,6 +43,10 @@ constructor TCustomShaders.Create(const VertexCode, FragmentCode: String);
     Shader[true].AttachVertexShader('#define ALPHA_TEST' + NL + VertexCode);
     Shader[true].AttachFragmentShader('#define ALPHA_TEST' + NL + FragmentCode);
     Shader[true].Link;
+    {$ifdef FPC}
+    SourceKey[False]:='custom|'+MD5Print(MD5String(VertexCode))+'|'+MD5Print(MD5String(FragmentCode))+'|0|';
+    SourceKey[True]:='custom|'+MD5Print(MD5String(VertexCode))+'|'+MD5Print(MD5String(FragmentCode))+'|1|';
+    {$endif}
   end;
 
 begin
@@ -58,10 +64,14 @@ begin
       DoInitialize({$I fallback.vs.inc}, {$I fallback.fs.inc});
     end;
   end;
+  WarmKeys[False]:=NewResourceWarmupKeys;WarmKeys[True]:=NewResourceWarmupKeys;
+  if RendererCache<>nil then RendererCache.FCustomWarmups.Add(Self);
 end;
 
 destructor TCustomShaders.Destroy;
 begin
+  if (RendererCache<>nil)and(RendererCache.FCustomWarmups<>nil)then RendererCache.FCustomWarmups.Remove(Self);
+  FreeAndNil(WarmKeys[False]);FreeAndNil(WarmKeys[True]);
   FreeAndNil(Shader[false]);
   FreeAndNil(Shader[true]);
 end;

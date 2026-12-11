@@ -2820,8 +2820,14 @@ begin
     ShadowVolumes and
     MainLightForShadowVolumes(MainLightPosition);
   if FShadowCasterSubset = nil then
-    Items.Render(Params)
-  else
+  begin
+    ShapesRenderer.PrepareGroupCollection(Params, AllShapesCollector);
+    try
+      Items.Render(Params);
+    finally
+      AllShapesCollector.ConfirmHiddenGroup := nil;
+    end;
+  end else
   begin
     SavedTransformation := Params.Transformation;
     SavedFrustum := Params.Frustum;
@@ -2973,11 +2979,13 @@ procedure TCastleViewport.RenderFromViewEverything(const RenderingCamera: TRende
         {$endif}
       end;
       RenderingCamera.RotationOnly := true;
+      if Assigned(InternalPassSample) then InternalPassSample(-1, true);
       BackgroundRenderer.Render(RenderingCamera, BackgroundWireframe,
         RenderRect, FProjection,
         { TODO: BackgroundRenderer should have its own ShapesRenderer,
           ShapesCollector. }
         AllShapesCollector, FilteredShapesCollector, ShapesRenderer);
+      if Assigned(InternalPassSample) then InternalPassSample(-1, false);
       RenderingCamera.RotationOnly := false;
     end;
   end;

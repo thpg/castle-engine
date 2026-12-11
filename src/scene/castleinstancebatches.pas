@@ -973,7 +973,8 @@ function TInstanceBatches.BuildBindings(B:TInstanceDrawBatch;C:TCollectedShape;
       B.FExpensiveDeformation:=True;
     if E.InterfaceDeclarations=nil then Exit;
     for I:=0 to E.InterfaceDeclarations.Count-1 do begin
-      F:=E.InterfaceDeclarations[I].Field;if F=nil then Continue;
+      F:=E.InterfaceDeclarations[I].Field;
+      if (F=nil) or F.InternalRenderPassUniform then Continue;
       if F is TSFNode then begin
         N:=TSFNode(F).Value;
         if(N is TPixelTextureNode)and(TPixelTextureNode(N).FdImage.Value is TRGBAlphaFloatImage)then begin

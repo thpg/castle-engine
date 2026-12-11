@@ -65,7 +65,7 @@ type
     FPreviousViewFrame: Int64;
     FLastPrefetchedQuery: TGLQuery;
     function GroupNearPlaneSafe(const Group: TStaticOcclusionGroup;
-      const CollectedShape: TCollectedShape): Boolean;
+      const SceneTransform: TMatrix4): Boolean;
     procedure AskGroup(const Group: TStaticOcclusionGroup;
       const CollectedShape: TCollectedShape; const Params: TRenderParams);
     function GroupVisible(const Group: TStaticOcclusionGroup;
@@ -80,6 +80,7 @@ type
     property Utils: TOcclusionCullingUtilsRenderer read FUtils;
     procedure BeginView(const Params: TRenderParams);
     function NeedsCurrentViewQueries: Boolean;
+    function ConfirmHiddenGroup(const Group: TStaticOcclusionGroup; const SceneTransform: TMatrix4): Boolean;
     function StaticGroup(const CollectedShape: TCollectedShape;
       const Params: TRenderParams; const PassParams: TRenderOnePassParams): TStaticOcclusionGroup;
     procedure BeginGroupPrefetch;
@@ -457,7 +458,7 @@ begin
 end;
 
 function TOcclusionCullingRenderer.GroupNearPlaneSafe(const Group: TStaticOcclusionGroup;
-  const CollectedShape: TCollectedShape): Boolean;
+  const SceneTransform: TMatrix4): Boolean;
 var
   ClipMatrix: TMatrix4;
   NearPlane: TVector4;
@@ -470,7 +471,7 @@ begin
     signed near-plane distance over the COMPLETE box in scene coordinates.
     OpenGL's near clip plane is clip.z + clip.w >= 0. This also covers the
     camera being inside the box and works with orthographic projections. }
-  ClipMatrix := Utils.ProjectionMatrix * Utils.CameraMatrix * CollectedShape.SceneTransform;
+  ClipMatrix := Utils.ProjectionMatrix * Utils.CameraMatrix * SceneTransform;
   for Axis := 0 to 3 do
     NearPlane.Data[Axis] := ClipMatrix.Data[Axis][2] + ClipMatrix.Data[Axis][3];
   for Axis := 0 to 2 do
@@ -479,6 +480,29 @@ begin
   NearDistance := NearPlane.X * NearestCorner.X + NearPlane.Y * NearestCorner.Y +
     NearPlane.Z * NearestCorner.Z + NearPlane.W;
   Result := NearDistance > 0.0001;
+end;
+
+function TOcclusionCullingRenderer.ConfirmHiddenGroup(const Group: TStaticOcclusionGroup;
+  const SceneTransform: TMatrix4): Boolean;
+var Frame: Int64;
+begin
+  Result := False;
+  Frame := TFramesPerSecond.RenderFrameId;
+  if (Group = nil) or (FVisibleFrame = Frame) or (Group.EvaluatedFrame = Frame) then Exit;
+  if (Group.QueryFrame <> Frame - 1) or (Group.QueryView <> FViewIdentity) or
+     (Group.QueryPass <> 0) or
+     not CompareMem(@Group.QueryTransform, @SceneTransform, SizeOf(SceneTransform)) or
+     not GroupNearPlaneSafe(Group, SceneTransform) then Exit;
+  { Peek at exactly the query the ordinary opaque pass will consume.
+    Leave its handle, age and renewal in GroupVisible. Never wait here. }
+  if Group.QueryAsked then
+    Result := (Group.QueryId <> GLObjectNone) and
+      OcclusionQueryResultAvailable(Group.QueryId, True) and not OcclusionQueryHit(Group.QueryId)
+  else
+    Result := not Group.Visible and not Group.EvaluatedFromParent and
+      (Group.EvaluatedFrame = Frame - 1) and (Group.EvaluatedView = FViewIdentity) and
+      (Group.EvaluatedPass = 0) and
+      CompareMem(@Group.EvaluatedTransform, @SceneTransform, SizeOf(SceneTransform));
 end;
 
 procedure TOcclusionCullingRenderer.AskGroup(const Group: TStaticOcclusionGroup;
@@ -541,7 +565,7 @@ begin
     if not OcclusionQueryResultAvailable(Group.QueryId, True) then Exit;
     Group.QueryAsked := False;
   end;
-  if not GroupNearPlaneSafe(Group, CollectedShape) then Exit;
+  if not GroupNearPlaneSafe(Group, CollectedShape.SceneTransform) then Exit;
   AskGroup(Group, CollectedShape, Params);
   FLastPrefetchedQuery := Group.QueryId;
   Group.EvaluatedFrame := -1;
@@ -674,7 +698,7 @@ begin
     camera cut does not invalidate it. Pending or old-view results still
     fail open. No wait, prediction or extension of negative-result lifetime. }
   if (FVisibleFrame = FrameId) and not CurrentResult then Group.Visible := True;
-  if not GroupNearPlaneSafe(Group, CollectedShape) then
+  if not GroupNearPlaneSafe(Group, CollectedShape.SceneTransform) then
     Group.Visible := True
   else if Available and not CurrentQuery then AskGroup(Group, CollectedShape, Params);
   Group.EvaluatedFrame := FrameId;
@@ -700,7 +724,7 @@ begin
      CompareMem(@Group.EvaluatedTransform, @CollectedShape.SceneTransform, SizeOf(TMatrix4)) then
   begin
     Inc(OcclusionGroupReuses);
-    Result := Group.Visible or not GroupNearPlaneSafe(Group, CollectedShape);
+    Result := Group.Visible or not GroupNearPlaneSafe(Group, CollectedShape.SceneTransform);
   end else if Group.ParentGroup <> nil then
     Result := BlendedObjectVisible(Group.ParentGroup, CollectedShape, Params);
 end;

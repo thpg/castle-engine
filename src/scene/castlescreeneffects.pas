@@ -92,7 +92,7 @@ type
       ScreenPointVao: TVertexArrayObject;
       ScreenPoint: packed array [0..3] of TScreenPoint;
 
-      FScreenEffectsEnable: Boolean;
+      FScreenEffectsEnable, FScreenEffectEmission: Boolean;
       FResolutionScale, CurrentResolutionScale: Single;
       FResolutionSmoothing: Boolean;
       ResolutionShader: TGLSLScreenEffect;
@@ -107,6 +107,12 @@ type
     procedure SetResolutionScale(const Value: Single);
     procedure FinishScreenEffects;
   protected
+    type
+      TPassSampleEvent = procedure(const Index: Integer; const Starting: Boolean) of object;
+    var
+      { Optional asynchronous GPU instrumentation. -1 is the background,
+        nonnegative values are enabled effects in execution order. }
+      InternalPassSample: TPassSampleEvent;
     { Valid only between Render and RenderOverChildren calls.
       Tells whether we actually use screen effects, thus RenderWithoutScreenEffects
       renders to texture.
@@ -206,6 +212,9 @@ type
       @link(TCastleAbstractRootTransform.TimeScale). }
     property ScreenEffectsTimeScale: Single
       read FScreenEffectsTimeScale write FScreenEffectsTimeScale {$ifdef FPC}default 1{$endif};
+
+    { Expose per-material emission coverage in the source alpha of the first screen effect. }
+    property ScreenEffectEmission: Boolean read FScreenEffectEmission write FScreenEffectEmission default false;
 
     { Enable or disable all screen effects added by AddScreenEffect.
       When this is @true, particular screen effects can still be enabled/disabled
@@ -580,7 +589,9 @@ var
           {$ifdef OpenGLES} GL_UNSIGNED_SHORT {$else} GL_UNSIGNED_BYTE {$endif});
       //glTexParameteri(ScreenEffectTextureTarget, GL_TEXTURE_COMPARE_MODE_ARB, GL_NONE);
       //glTexParameteri(ScreenEffectTextureTarget, GL_DEPTH_TEXTURE_MODE_ARB, GL_LUMINANCE);
-    end else
+    end else if FScreenEffectEmission then
+      TexImage2D({$ifdef OpenGLES} GL_RGBA {$else} GL_RGBA8 {$endif}, GL_RGBA, GL_UNSIGNED_BYTE)
+    else
       TexImage2D({$ifdef OpenGLES} GL_RGB {$else} GL_RGB8 {$endif},
         GL_RGB, GL_UNSIGNED_BYTE);
 
@@ -595,6 +606,7 @@ var
        (ScreenEffectTextureSrc = GLObjectNone) or
        (CurrentScreenEffectsNeedDepth <> (ScreenEffectTextureDepth <> GLObjectNone)) or
        (ScreenEffectRTT = nil) or
+       (ScreenEffectRTT.ScreenEmissionTarget <> FScreenEffectEmission) or
        (ScreenEffectTextureWidth  <> SR.Width ) or
        (ScreenEffectTextureHeight <> SR.Height) then
     begin
@@ -632,6 +644,8 @@ var
       ScreenEffectRTT.SetTexture(ScreenEffectTextureDest, ScreenEffectTextureTarget);
       ScreenEffectRTT.CompleteTextureTarget := ScreenEffectTextureTarget;
       { use the same multi-sampling strategy as container }
+      ScreenEffectRTT.ColorBufferAlpha := FScreenEffectEmission;
+      ScreenEffectRTT.ScreenEmissionTarget := FScreenEffectEmission;
       ScreenEffectRTT.MultiSampling := GLFeatures.CurrentMultiSampling;
       if CurrentScreenEffectsNeedDepth then
       begin
@@ -706,7 +720,7 @@ var
 
   procedure RenderWithScreenEffectsCore;
 
-    procedure RenderOneEffect(Shader: TGLSLProgram);
+    procedure RenderOneEffect(Shader: TGLSLProgram; const PassIndex: Integer);
     var
       BoundTextureUnits: Cardinal;
       AttribVertex, AttribTexCoord: TGLSLAttribute;
@@ -779,7 +793,9 @@ var
       AttribTexCoord.EnableArrayVector2(ScreenPointVao, SizeOf(TScreenPoint),
         OffsetUInt(ScreenPoint[0].TexCoord, ScreenPoint[0]));
 
+      if Assigned(InternalPassSample) then InternalPassSample(PassIndex, true);
       glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+      if Assigned(InternalPassSample) then InternalPassSample(PassIndex, false);
 
       if (Shader = ResolutionShader) and FResolutionSmoothing then
       begin
@@ -818,7 +834,7 @@ var
     begin
       ScreenEffectRTT.RenderBegin;
       ScreenEffectRTT.SetTexture(ScreenEffectTextureDest, ScreenEffectTextureTarget);
-      RenderOneEffect(GetScreenEffect(I));
+      RenderOneEffect(GetScreenEffect(I), I);
       ScreenEffectRTT.RenderEnd;
 
       SwapValues(ScreenEffectTextureDest, ScreenEffectTextureSrc);
@@ -828,7 +844,7 @@ var
     RenderContext.ScissorSuspended := SavedScissorSuspended;
     RenderContext.ViewportDelta := TVector2Integer.Zero;
     RenderContext.Viewport := RenderRect.Round;
-    RenderOneEffect(GetScreenEffect(CurrentScreenEffectsCount - 1));
+    RenderOneEffect(GetScreenEffect(CurrentScreenEffectsCount - 1), CurrentScreenEffectsCount - 1);
   end;
 
   procedure EndRenderingToTexture;

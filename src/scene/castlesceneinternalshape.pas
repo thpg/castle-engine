@@ -296,7 +296,7 @@ var
   ShapeSortPrepareSeconds: Double;
   StaticOcclusionIndexBuilds, StaticOcclusionIndexedShapes: QWord;
   UseStaticFrustumRuns: Boolean = True;
-  StaticFrustumRunBuilds, StaticFrustumGroupTests, StaticFrustumSkippedShapes: QWord;
+  StaticFrustumRunBuilds, StaticFrustumGroupTests, StaticFrustumSkippedShapes, StaticEarlyHiddenParts: QWord;
 
 implementation
 

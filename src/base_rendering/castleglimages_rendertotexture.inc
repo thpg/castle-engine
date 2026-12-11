@@ -47,6 +47,7 @@
     RenderbufferColor, RenderbufferDepth, RenderbufferStencil: TGLRenderbuffer;
 
     FramebufferBound: Boolean;
+    FScreenEmissionTarget, FPreviousEmissionTarget: Boolean;
     FColorBufferAlpha: Boolean;
     FMultiSampling: Cardinal;
   public
@@ -185,6 +186,9 @@
     { Release all OpenGL stuff (if anything initialized).
       This is also automatically called in destructor. }
     procedure GLContextClose;
+
+    { Store inverse emission coverage in the alpha channel during this FBO render. }
+    property ScreenEmissionTarget: Boolean read FScreenEmissionTarget write FScreenEmissionTarget;
 
     { Begin rendering into the texture. Commands following this will
       render to the texture image.
@@ -712,6 +716,8 @@ begin
     end;
     Assert(FramebufferBound);
   end;
+  FPreviousEmissionTarget := RenderContext.ScreenEmissionTarget;
+  RenderContext.ScreenEmissionTarget := FScreenEmissionTarget and (Framebuffer <> GLObjectNone);
 end;
 
 { A debug trick, saves color or depth buffer of the generated framebuffer image
@@ -799,6 +805,7 @@ begin
     end;
   end;
 
+  RenderContext.ScreenEmissionTarget := FPreviousEmissionTarget;
   Dec(FOffscreenRendering);
 end;
 

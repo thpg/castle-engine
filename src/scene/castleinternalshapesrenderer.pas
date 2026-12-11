@@ -52,6 +52,7 @@ type
     { Optional borrowed filter; checked before allocating a collected entry. }
     ShapeFilter: TCollectedShapeFilter;
     WholeObjectFilter: TWholeObjectFilter;
+    ConfirmHiddenGroup: TWholeObjectFilter;
     { A specialised pass may express its complete shape predicate through
       whole-object categories and bounds. Other collection paths still
       apply ShapeFilter to individual meshes. }
@@ -167,6 +168,7 @@ type
   public
     constructor Create;
     destructor Destroy; override;
+    procedure PrepareGroupCollection(const Params: TRenderParams; const Collector: TShapesCollector);
 
     procedure PrepareResources;
     procedure GLContextClose;
@@ -1292,6 +1294,22 @@ begin
     GLFeatures.OcclusionQuery and
     GLFeatures.VertexBufferObject and
     (GLFeatures.OcclusionQueryCounterBits > 0);
+end;
+
+procedure TShapesRenderer.PrepareGroupCollection(const Params: TRenderParams;
+  const Collector: TShapesCollector);
+begin
+  Collector.ConfirmHiddenGroup := nil;
+  if not EffectiveOcclusionCulling or not UseStaticOcclusionGroups or
+     ResourceWarmupActive or Params.UsingShadowVolumes or (Params.InternalPass <> 0) or
+     (Params.RenderingCamera.Target <> rtScreen) or (Renderer.RenderMode <> rmRender) or
+     (InternalForceWireframe <> weNormal) or Assigned(OnCustomShapeSort) or
+     Assigned(Collector.WholeObjectFilter) or Assigned(Collector.ShapeFilter) then Exit;
+  FOcclusionCullingRenderer.Utils.ProjectionMatrix := RenderContext.ProjectionMatrix;
+  FOcclusionCullingRenderer.Utils.CameraMatrix := Params.RenderingCamera.Matrix;
+  FOcclusionCullingRenderer.BeginView(Params);
+  if not FOcclusionCullingRenderer.NeedsCurrentViewQueries then
+    Collector.ConfirmHiddenGroup := {$ifdef FPC}@{$endif}FOcclusionCullingRenderer.ConfirmHiddenGroup;
 end;
 
 procedure TShapesRenderer.SetOcclusionCulling(const Value: Boolean);

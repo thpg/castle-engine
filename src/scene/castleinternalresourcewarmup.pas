@@ -18,6 +18,9 @@ var
   ResourceWarmupActive: Boolean = False;
   ResourceWarmupSliced: Boolean = False;
   ResourceWarmupUniqueResources: Boolean = False;
+  { Optional GL-thread observer owned by the active loading catalogue.
+    Records considered draws, including draws reused by the normal warmup. }
+  ResourceWarmupCapture: TStrings = nil;
 procedure BeginResourceWarmup(const Target: string; Budget: Cardinal;
   Fallback: TStringList; ShapeStart: Cardinal = 0; ShapeCount: Cardinal = 0;
   TimeBudgetMS: Cardinal = 0; UniqueResources: Boolean = False);
@@ -30,6 +33,7 @@ function ResourceWarmupRenderAllowed: Boolean;
 function ResourceWarmupAllows(Known: TStringList; const Variant: string): Boolean;
 procedure ResourceWarmupDrawn(Known: TStringList; const Variant: string);
 function NewResourceWarmupKeys: TStringList;
+procedure CaptureWarmupVariant(const ProgramKey,Variant:String);
 implementation
 var
   CurrentTarget: string;
@@ -39,6 +43,12 @@ var
   CurrentShapeStart, CurrentShapeCount, CurrentTimeBudget: Cardinal;
   CurrentStarted: Boolean;
   CurrentStartTime: QWord;
+
+procedure CaptureWarmupVariant(const ProgramKey,Variant:String);
+begin
+  if ProgramKey='' then ResourceWarmupCapture.Add('!')
+  else ResourceWarmupCapture.Add(ProgramKey+CurrentTarget+'|'+Variant);
+end;
 
 function NewResourceWarmupKeys: TStringList;
 begin
