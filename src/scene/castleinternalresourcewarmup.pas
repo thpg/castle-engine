@@ -12,22 +12,25 @@ type
   TResourceWarmupStats = record
     Considered, Draws, Reused, Deferred: Cardinal;
     SceneShapeCount, Prepared, Rendered, Invalidated: Cardinal;
+    PendingLinks: Cardinal;
     BudgetExpired: Boolean;
   end;
 var
   ResourceWarmupActive: Boolean = False;
   ResourceWarmupSliced: Boolean = False;
   ResourceWarmupUniqueResources: Boolean = False;
+  ResourceWarmupParallelLinks: Boolean = False;
   { Optional GL-thread observer owned by the active loading catalogue.
     Records considered draws, including draws reused by the normal warmup. }
   ResourceWarmupCapture: TStrings = nil;
 procedure BeginResourceWarmup(const Target: string; Budget: Cardinal;
   Fallback: TStringList; ShapeStart: Cardinal = 0; ShapeCount: Cardinal = 0;
-  TimeBudgetMS: Cardinal = 0; UniqueResources: Boolean = False);
+  TimeBudgetMS: Cardinal = 0; UniqueResources: Boolean = False; ParallelLinks: Boolean = False);
 function EndResourceWarmup: TResourceWarmupStats;
 function ResourceWarmupSelectShape(Index, Total: Cardinal): Boolean;
 procedure ResourceWarmupShapeRange(Total: Integer; out First, PastLast: Integer);
 procedure ResourceWarmupInvalidated;
+procedure ResourceWarmupLinkPending;
 function ResourceWarmupPrepareAllowed: Boolean;
 function ResourceWarmupRenderAllowed: Boolean;
 function ResourceWarmupAllows(Known: TStringList; const Variant: string): Boolean;
@@ -35,6 +38,7 @@ procedure ResourceWarmupDrawn(Known: TStringList; const Variant: string);
 function NewResourceWarmupKeys: TStringList;
 procedure CaptureWarmupVariant(const ProgramKey,Variant:String);
 implementation
+uses CastleTimeUtils;
 var
   CurrentTarget: string;
   CurrentBudget: Cardinal;
@@ -42,7 +46,7 @@ var
   CurrentStats: TResourceWarmupStats;
   CurrentShapeStart, CurrentShapeCount, CurrentTimeBudget: Cardinal;
   CurrentStarted: Boolean;
-  CurrentStartTime: QWord;
+  CurrentStartTime: TTimerResult;
 
 procedure CaptureWarmupVariant(const ProgramKey,Variant:String);
 begin
@@ -60,7 +64,7 @@ end;
 
 procedure BeginResourceWarmup(const Target: string; Budget: Cardinal;
   Fallback: TStringList; ShapeStart, ShapeCount, TimeBudgetMS: Cardinal;
-  UniqueResources: Boolean);
+  UniqueResources, ParallelLinks: Boolean);
 begin
   if ResourceWarmupActive then raise EInvalidOp.Create('Nested resource warmup');
   if (Budget=0) or (Fallback=nil) then raise EArgumentException.Create('Invalid resource warmup scope');
@@ -70,6 +74,7 @@ begin
   CurrentTimeBudget:=TimeBudgetMS;CurrentStarted:=False;
   ResourceWarmupSliced:=ShapeCount<>0;
   ResourceWarmupUniqueResources:=UniqueResources;
+  ResourceWarmupParallelLinks:=ParallelLinks;
   ResourceWarmupActive:=True;
 end;
 
@@ -79,6 +84,7 @@ begin
   ResourceWarmupActive:=False;
   ResourceWarmupSliced:=False;
   ResourceWarmupUniqueResources:=False;
+  ResourceWarmupParallelLinks:=False;
   CurrentFallback:=nil;CurrentTarget:='';
 end;
 
@@ -109,6 +115,13 @@ begin
   begin Inc(CurrentStats.Deferred);Inc(CurrentStats.Invalidated) end;
 end;
 
+procedure ResourceWarmupLinkPending;
+begin
+  Assert(ResourceWarmupActive and ResourceWarmupParallelLinks);
+  Inc(CurrentStats.Deferred);
+  Inc(CurrentStats.PendingLinks);
+end;
+
 function AdmitWork(var Admitted: Cardinal): Boolean;
 begin
   Result:=True;
@@ -119,10 +132,10 @@ begin
       progress; a one-shape slice is the indivisible fallback, including all
       of its passes. The caller shrinks an over-budget slice down to one. }
     if not CurrentStarted then begin
-      CurrentStarted:=True;CurrentStartTime:=GetTickCount64;
+      CurrentStarted:=True;CurrentStartTime:=Timer;
     end;
     if (CurrentShapeCount<>1) and (Admitted<>0) and
-       (GetTickCount64-CurrentStartTime>=CurrentTimeBudget) then begin
+       (TimerSeconds(Timer,CurrentStartTime)*1000>=CurrentTimeBudget) then begin
       CurrentStats.BudgetExpired:=True;Inc(CurrentStats.Deferred);Exit(False);
     end;
   end;

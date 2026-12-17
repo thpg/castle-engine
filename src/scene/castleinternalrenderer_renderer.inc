@@ -225,6 +225,12 @@
       );
     var
       RenderMode: TRenderMode;
+      { Explicit opt-in for a camera depth target. It keeps the camera
+        collection, alpha-test policy and instance transforms unchanged. }
+      CameraDepthOnly: Boolean;
+      CameraDepthPrepared, CameraDepthFallback, CameraDepthReplay,
+        CameraDepthCapture, CameraDepthPositions: QWord;
+    procedure PrepareCameraDepth;
 
     { Constructor. }
     constructor Create(AOwner: TComponent); override;
@@ -283,6 +289,16 @@ begin
   FreeAndNil(PreparedShader);
   GLContextClose;
   inherited;
+end;
+
+procedure TRenderer.PrepareCameraDepth;
+begin
+  { The same rigid position shader is also sufficient to project a
+    completed opaque pose. Create only during resource preparation. }
+  if ShadowMapsShaders = nil then
+    ShadowMapsShaders := TCustomShaders.Create(
+      {$I shadow_map_generate.vs.inc},
+      {$I shadow_map_generate.fs.inc});
 end;
 
 procedure TRenderer.GLContextClose;
@@ -1666,10 +1682,7 @@ procedure TRenderer.RenderShapeInside(const Shape: TX3DRendererShape;
                HasVertexEffects(Shape.State.Appearance.FdEffects.InternalItems))))
           ) then
           begin
-            if ShadowMapsShaders = nil then
-              ShadowMapsShaders := TCustomShaders.Create(
-                {$I shadow_map_generate.vs.inc},
-                {$I shadow_map_generate.fs.inc});
+            PrepareCameraDepth;
             MeshRenderer.CustomShaders := ShadowMapsShaders;
           end;
         end;

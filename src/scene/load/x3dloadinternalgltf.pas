@@ -1273,8 +1273,12 @@ var
 
               Texture := TPixelTextureNode.Create;
               try
-                TPixelTextureNode(Texture).FdImage.Value :=
-                  LoadImage(Stream, GltfImage.MimeType, []);
+                if (LoadOptions <> nil) and Assigned(LoadOptions.GltfDecodeImage) then
+                  TPixelTextureNode(Texture).FdImage.Value :=
+                    LoadOptions.GltfDecodeImage(Stream, GltfImage.MimeType)
+                else
+                  TPixelTextureNode(Texture).FdImage.Value :=
+                    LoadImage(Stream, GltfImage.MimeType, []);
               except
                 on E: Exception do
                   WritelnWarning('glTF', 'Cannot load the texture from glTF binary buffer with mime type %s: %s',

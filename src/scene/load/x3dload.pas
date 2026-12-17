@@ -82,7 +82,7 @@ unit X3DLoad;
 interface
 
 uses SysUtils, Classes, Generics.Collections,
-  CastleUtils, CastleVectors, X3DNodes, CastleStringUtils, CastleClassUtils;
+  CastleUtils, CastleVectors, X3DNodes, CastleStringUtils, CastleClassUtils, CastleImages;
 
 type
   { Optional model load options. Models are typically loaded using @link(LoadNode)
@@ -108,6 +108,12 @@ type
   TCastleSceneLoadOptions = class(TCastleComponent)
   strict private
     FGltfPhongMaterials: Boolean;
+  public
+    { Optional per-load decoder for embedded glTF images. The loader owns
+      the returned image and may flip or change pixels. The borrowed stream
+      is positioned at the start of the encoded image. }
+    GltfDecodeImage: function(const Stream: TMemoryStream;
+      const MimeType: String): TCastleImage of object;
   published
     { Makes model loaded from glTF use Phong materials (TMaterialNode) instead of
       Physically-Based Rendering materials (TPhysicalMaterialNode).
@@ -406,7 +412,7 @@ function InternalRegisteredModelFormats: TModelFormatList;
 implementation
 
 uses
-  CastleImages, CastleUriUtils, CastleInternalNodeInterpolator, CastleDownload
+  CastleUriUtils, CastleInternalNodeInterpolator, CastleDownload
   {$IFNDEF CASTLE_GEO_SUPPORT_DISABLE}, X3DLoadInternalGEO {$ENDIF}
   {$IFNDEF CASTLE_3DS_SUPPORT_DISABLE}, X3DLoadInternal3DS {$ENDIF}
   {$IFNDEF CASTLE_OBJ_SUPPORT_DISABLE}, X3DLoadInternalOBJ {$ENDIF}

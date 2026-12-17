@@ -1051,11 +1051,11 @@ begin
     end;
     if Render_HiddenGate<>nil then
     begin
-      { Keep an actual opaque draw to renew the query in its ordinary pass.
-        Its result covers glass rendered by the same viewport. A separate
-        transparent collector has its own renderer and retains its entries. }
-      if Render_GroupHasOpaque and ((Render_Collector.DeferredBlending = nil) or
-         (Shape.AlphaChannel <> acBlending)) then
+      { A confirmed whole-object box includes its glass. Keep the first
+        opaque member to renew the query in this viewport. Subsequent
+        members are hidden even when blending is deferred to another
+        renderer. Glass before the first opaque member stays conservative. }
+      if Render_GroupHasOpaque then
       begin
         Inc(StaticEarlyHiddenParts);
         Exit;

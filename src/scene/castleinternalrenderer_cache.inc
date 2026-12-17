@@ -174,6 +174,11 @@
       Shader: TShader; const ShapeNiceName: string): TShaderProgramCache;
 
     procedure Program_DecReference(var ProgramCache: TShaderProgramCache);
+    { Poll before sealing the program library, with the GL context current. }
+    function FinishWarmupLinks: Boolean;
+    { A sweep waiting only for driver links can poll instead of submitting
+      its already visited geometry until a program can be finalized. }
+    function WarmupLinksRunning: Boolean;
 
     { Free (and Self <> nil) when the cache will be empty (maybe immediately,
       maybe later).
@@ -1106,18 +1111,81 @@ begin
       Exit(Entry.ShaderProgram);
 end;
 
+function TRendererCache.WarmupLinksRunning: Boolean;
+var Entry: TShaderProgramCache;
+begin
+  Result := false;
+  if ProgramCaches = nil then Exit;
+  { Inspect live cache entries. Never keep raw program IDs or scene pointers
+    between loading frames. Any completed or empty queue resumes traversal. }
+  for Entry in ProgramCaches do
+    if (Entry.ShaderProgram <> nil) and Entry.ShaderProgram.LinkSubmitted then
+    begin
+      if Entry.ShaderProgram.WarmupLinkReady then Exit(false);
+      Result := true;
+    end;
+end;
+
+function TRendererCache.FinishWarmupLinks: Boolean;
+var
+  I: Integer;
+  Entry: TShaderProgramCache;
+begin
+  Result := true;
+  if ProgramCaches = nil then Exit;
+  { A cancelled traversal can leave an unclaimed executable. It has no
+    borrowers or draw keys. Finish the GPU work before sealing and discard
+    the wrapper without admitting it as a prepared program. }
+  for I := ProgramCaches.Count - 1 downto 0 do
+  begin
+    Entry := ProgramCaches[I];
+    if (Entry.ShaderProgram <> nil) and Entry.ShaderProgram.LinkSubmitted then
+    begin
+      Assert(Entry.References = 0);
+      if not Entry.ShaderProgram.WarmupLinkReady then Exit(false);
+      ProgramCaches.Delete(I);
+    end;
+  end;
+end;
+
 function TRendererCache.Program_IncReference(
   Shader: TShader; const ShapeNiceName: string): TShaderProgramCache;
 var
   I: Integer;
-  Reused: TShaderProgramCache;
+  Reused, Submitted: TShaderProgramCache;
   PrepareTick, PrepareMs: QWord;
+
+  function CanQueue: Boolean;
+  const MaxPending = 16;
+  var Entry: TShaderProgramCache; Count: Integer;
+  begin
+    if not ResourceWarmupParallelLinks or (Submitted <> nil) then Exit(false);
+    Count := 0;
+    for Entry in ProgramCaches do
+      if (Entry.ShaderProgram <> nil) and Entry.ShaderProgram.LinkSubmitted then
+      begin
+        Inc(Count);
+        if Count >= MaxPending then Exit(false);
+      end;
+    Result := true;
+  end;
 begin
+  Submitted := nil;
   for I := 0 to ProgramCaches.Count - 1 do
   begin
     Result := ProgramCaches[I];
     if Result.MatchesHash(Shader.CodeHash) then
     begin
+      { An in-flight link has no reference owned by a shape. Only the
+        warmup traversal may defer its draw. Other callers complete Link
+        normally before receiving the program. }
+      if (Result.ShaderProgram <> nil) and Result.ShaderProgram.LinkSubmitted then
+      begin
+        if ResourceWarmupParallelLinks and not Result.ShaderProgram.WarmupLinkReady then
+          Exit(nil);
+        Submitted := Result;
+        Break;
+      end;
       Inc(Result.References);
       if LogRendererCache then
         WritelnLog('++', 'Shader program (hash %s): %d', [Result.Hash.ToString, Result.References]);
@@ -1130,17 +1198,27 @@ begin
     Decline it before requesting any compile, link or binary load. }
   if Shader.OptionalRigidInstance and ShaderPreparationStatistics.Sealed then
     raise EInstanceBatchUnsupported.Create('Rigid instance program is outside the prepared library');
-  Result := TShaderProgramCache.Create;
-  ProgramCaches.Add(Result);
+  if Submitted <> nil then Result := Submitted else
+  begin
+    Result := TShaderProgramCache.Create;
+    ProgramCaches.Add(Result);
+    Result.Hash := Shader.CodeHash;
+  end;
   Result.References := 1;
-  Result.Hash := Shader.CodeHash;
 
   { REZVIVO: the fast shared-program cache hit above does not read a timer.
     This includes shader composition and optional program-binary disk load. }
   PrepareTick := GetTickCount64;
   try
-    Result.ShaderProgram := TX3DGLSLProgram.Create;
-    Shader.LinkProgram(Result.ShaderProgram, ShapeNiceName, @FindResidentProgram);
+    if Submitted = nil then Result.ShaderProgram := TX3DGLSLProgram.Create;
+    Shader.LinkProgram(Result.ShaderProgram, ShapeNiceName, @FindResidentProgram, CanQueue);
+    { An alias hit takes precedence even if this candidate had a link
+      pending. The accepted program already owns its validated bindings. }
+    if (Shader.ReusedResidentProgram = nil) and Result.ShaderProgram.LinkSubmitted then
+    begin
+      Result.References := 0;
+      Exit(nil);
+    end;
     if Shader.ReusedResidentProgram <> nil then
     begin
       Reused := nil;

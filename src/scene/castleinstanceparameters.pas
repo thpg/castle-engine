@@ -564,15 +564,28 @@ var T: TTokens; Removed: array of Boolean; Declared,Used: array of Boolean;
   I,J,K,L,N,First,NameStart,NameEnd,TypeIndex: Integer;
   HelperAt,LinePos,EndLine:Integer;
   HasMapped,ArrayDeclarator: Boolean;
+  NameHeads:array[0..255]of Integer;
+  NextName:array of Integer;
   E: TInstanceParameterEntry; Helpers,Body,S,Fn,Fetch,Kept,UniformPrefix,TextLine,OffsetInit: String;
 
   function Fail(const Msg: String): Boolean;
   begin Error:=Msg; Result:=False end;
-  function FindName(const Name: String): Integer;
-  var Q: Integer;
+  { A complete material can have dozens of parameters. Looking up every
+    token via Entries used to copy an entire managed record per comparison.
+    The chains only store indices. Keep exact case-sensitive name matching. }
+  function Bucket(const Name: String): Integer; inline;
   begin
-    for Q:=0 to Layout.Count-1 do if (Layout.Entries[Q].Name<>'') and
-      (Layout.Entries[Q].Name=Name) then Exit(Q); Result:=-1;
+    Result := (Length(Name) xor Ord(Name[1]) xor (Ord(Name[Length(Name)]) shl 2)) and 255;
+  end;
+  function FindName(const Name: String): Integer;
+  begin
+    if Name='' then Exit(-1);
+    Result:=NameHeads[Bucket(Name)];
+    while Result>=0 do
+    begin
+      if Layout.FEntries[Result].Name=Name then Exit;
+      Result:=NextName[Result];
+    end;
   end;
   function Getter(Q: Integer): String;
   begin Result:=HelperPrefix+IntToStr(Q) end;
@@ -741,9 +754,16 @@ begin
       for I:=2 to Length(DescriptorFunction)do if not IsIdent(DescriptorFunction[I])then
         Exit(Fail('Invalid descriptor function'));
     end;
-    for I:=0 to Layout.Count-1 do if Layout.Entries[I].Name<>'' then
-      for J:=0 to I-1 do if Layout.Entries[J].Name=Layout.Entries[I].Name then
+    FillChar(NameHeads,SizeOf(NameHeads),$FF);
+    SetLength(NextName, Layout.Count);
+    for I:=0 to Layout.Count-1 do if Layout.FEntries[I].Name<>'' then
+    begin
+      if FindName(Layout.FEntries[I].Name)>=0 then
         Exit(Fail('Ambiguous layout names; supply shader-local bindings'));
+      J:=Bucket(Layout.FEntries[I].Name);
+      NextName[I]:=NameHeads[J];
+      NameHeads[J]:=I;
+    end;
     Tokenize(Shader,T); if Length(T)=0 then Exit(True);
     SetLength(Removed,Length(T)); SetLength(RemoveEnd,Length(T));
     SetLength(DeclarationReplacement,Length(T));

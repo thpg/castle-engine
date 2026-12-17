@@ -276,6 +276,9 @@ type
     ProgramId: TGLprogram;
     ShaderIds: TGLShaderList;
     FSaveBinaryRequested: Boolean;
+    FLinkSubmitted: Boolean;
+    FLinkSubmittedAt: QWord;
+    FCubeSamplerKnown, FUsesCubeSampler: Boolean;
     {$ifndef CASTLE_WEBGL}
     type
       TUniformValueEntry = record
@@ -394,6 +397,13 @@ type
       const Parts: TStrings); overload;
 
     procedure DetachAllShaders;
+    { Loading only. A submitted program still needs Link for status, errors
+      and descendant initialization. Never bind a pending program. }
+    function SubmitWarmupLink: Boolean;
+    function WarmupLinkReady: Boolean;
+    { Only used to filter unrelated texture bindings from warmup keys. }
+    function WarmupUsesCubeSampler: Boolean;
+    property LinkSubmitted: Boolean read FLinkSubmitted;
 
     { Finalize a successfully linked, immutable library program. Call only
       after derived Link initialization and optional binary-cache saving.
@@ -2370,6 +2380,7 @@ begin
   end;
 
   ShaderIds.Count := 0;
+  FLinkSubmitted := false;
 
   for ShaderType := Low(TShaderType) to High(TShaderType) do
   begin
@@ -2405,6 +2416,88 @@ begin
     raise EGLSLProgramLinkError.Create('Cannot finalize an unlinked shader program: ' + Name);
   DetachAllShaders;
   FLinkedProgramFinalized := True;
+end;
+
+function TGLSLProgram.SubmitWarmupLink: Boolean;
+begin
+  Result:=false;
+  {$if defined(FPC) and defined(MSWINDOWS) and not defined(OpenGLES)}
+  if FLinkSubmitted or FSaveBinaryRequested or (ShaderIds.Count=0) or
+     not GL_ARB_parallel_shader_compile or not HasStage[stVertex] or
+     (FragmentShaderRequired and not HasStage[stFragment]) then Exit;
+  CheckLinkMutable;
+  InvalidateUniformValues;
+  ShaderLinkRequested(Name);
+  glLinkProgram(ProgramId);
+  FLinkSubmittedAt:=GetTickCount64;
+  FLinkSubmitted:=true;
+  Result:=true;
+  {$endif}
+end;
+
+function TGLSLProgram.WarmupUsesCubeSampler: Boolean;
+{$if defined(FPC) and defined(MSWINDOWS) and not defined(OpenGLES)}
+var I, Count, UniformSize: TGLint;
+  Kind: TGLenum;
+  NameLength: TGLsizei;
+  FirstChar: AnsiChar;
+{$endif}
+begin
+  Result:=true;
+  {$if defined(FPC) and defined(MSWINDOWS) and not defined(OpenGLES)}
+  if FCubeSamplerKnown then Exit(FUsesCubeSampler);
+  if FLinkSubmitted or not Assigned(glGetActiveUniform) then Exit;
+  { OpenGL retains independent 2D and cube map bindings on each unit.
+    A cube left by the sky is irrelevant to a program without a cube
+    sampler. Keep all bindings if the driver cannot tell us the type. }
+  Count:=-1;
+  glGetProgramiv(ProgramId,GL_ACTIVE_UNIFORMS,@Count);
+  if Count<0 then Exit;
+  for I:=0 to Count-1 do
+  begin
+    Kind:=0;
+    glGetActiveUniform(ProgramId,I,1,
+      {$ifndef USE_DGL}@{$endif}NameLength,
+      {$ifndef USE_DGL}@{$endif}UniformSize,
+      {$ifndef USE_DGL}@{$endif}Kind,@FirstChar);
+    case Kind of
+      0: Exit;
+      GL_SAMPLER_CUBE, GL_SAMPLER_CUBE_SHADOW, GL_INT_SAMPLER_CUBE,
+      GL_UNSIGNED_INT_SAMPLER_CUBE:
+        begin
+          FUsesCubeSampler:=true;
+          FCubeSamplerKnown:=true;
+          Exit;
+        end;
+    end;
+  end;
+  FUsesCubeSampler:=false;
+  FCubeSamplerKnown:=true;
+  Result:=false;
+  {$endif}
+end;
+
+function TGLSLProgram.WarmupLinkReady: Boolean;
+{$if defined(FPC) and defined(MSWINDOWS) and not defined(OpenGLES)}
+var Status: TGLuint;
+{$endif}
+begin
+  Result:=true;
+  {$if defined(FPC) and defined(MSWINDOWS) and not defined(OpenGLES)}
+  if FLinkSubmitted then
+  begin
+    Status:=0;
+    glGetProgramiv(ProgramId,GL_COMPLETION_STATUS_ARB,@Status);
+    Result:=Status<>0;
+    { A runtime that fails to signal asynchronous completion must still
+      finish through the normal, synchronous status check while loading. }
+    if (not Result) and (GetTickCount64-FLinkSubmittedAt>=5000) then
+    begin
+      glGetProgramiv(ProgramId,GL_LINK_STATUS,@Status);
+      Result:=true;
+    end;
+  end;
+  {$endif}
 end;
 
 procedure TGLSLProgram.Link;
@@ -2461,6 +2554,7 @@ var
   {$endif}
 begin
   CheckLinkMutable;
+  FCubeSamplerKnown:=false;
   InvalidateUniformValues;
   if GLFeatures.Shaders then
   begin
@@ -2489,12 +2583,18 @@ begin
       glProgramParameteri(ProgramId, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
     {$endif}
     PrepareTick := GetTickCount64;
-    ShaderLinkRequested(Name);
     {$if defined(ANDROID) and defined(FPC)}
+    ShaderLinkRequested(Name);
     if not AndroidLinkProgram(ProgramId, LinkedInt, Name) then
     begin
+      glLinkProgram(ProgramId);
+    {$else}
+    if FLinkSubmitted then FLinkSubmitted:=false
+    else begin
+      ShaderLinkRequested(Name);
+      glLinkProgram(ProgramId);
+    end;
     {$endif}
-    glLinkProgram(ProgramId);
 
     {$ifdef CASTLE_WEBGL}
     Linked := glGetProgramParameter(ProgramId, GL_LINK_STATUS);

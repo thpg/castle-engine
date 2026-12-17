@@ -95,7 +95,11 @@ type
     ProfileData:TCastleRenderVertexData;
     ProfileStreams:TShapeProfileStreams;
     DeformationUniformsSkipped: Boolean;
+    WarmupLinkPending: Boolean;
+    CameraDepthProgram: Boolean;
+    ReadyDepthVbo: TGLBuffer;
     UniformTextureBase: Cardinal;
+    function SelectReadyDepth(const P: TX3DShaderProgram): Boolean;
     function PerVertexColor: Boolean;
     function CachedPoseDecision(const ProgramObject: TX3DShaderProgram): TPoseCacheDecision;
   protected
@@ -220,6 +224,52 @@ begin
   end;
   {$endif}
   Result := DecidePoseCache(Input);
+end;
+
+{$ifndef OpenGLES}
+const
+  PoseStride = 10 * SizeOf(Single);
+
+procedure AdvancePoseFrame(const C: TShapePoseCache; const Frame: QWord);
+begin
+  if C.PoseFrame <> Frame then
+  begin
+    C.PoseFrame := Frame;
+    if C.PosePending then
+    begin
+      C.PoseRead := 1 - C.PoseRead;
+      C.PosePending := false;
+    end;
+  end;
+end;
+{$endif}
+
+function TBaseCoordinateRenderer.SelectReadyDepth(const P: TX3DShaderProgram): Boolean;
+{$ifndef OpenGLES}
+var
+  Decision: TPoseCacheDecision;
+  C: TShapePoseCache;
+{$endif}
+begin
+  Result := False;
+  {$ifndef OpenGLES}
+  if not P.PositionOnlyReplay or (Renderer.ShadowMapsShaders = nil) or
+     (Renderer.InstanceBatch <> nil) or PrepareRenderShape or ResourceWarmupActive then Exit;
+  Decision := CachedPoseDecision(P);
+  if not Decision.SkipDeformationUniforms then Exit;
+  { No effect/texture setup between the validity check and the draw. Use
+    the same pending-buffer transition as feedback and the colour pass. }
+  C := Shape.Cache.PoseCache(Renderer.InstanceValues);
+  if C.SharedLease <> nil then Exit;
+  AdvancePoseFrame(C, Decision.Frame);
+  ReadyDepthVbo := C.PoseVbo[C.PoseRead];
+  CurrentMeshShader := Renderer.ShadowMapsShaders.Shader[False];
+  RenderContext.CurrentProgram := CurrentMeshShader;
+  Inc(CachedMeshDraws);
+  Inc(Renderer.CameraDepthReplay);
+  Inc(Renderer.CameraDepthPositions);
+  Result := True;
+  {$endif}
 end;
 
 procedure TBaseCoordinateRenderer.Render;
@@ -488,7 +538,6 @@ var
 
   procedure PrepareCachedPose;
   {$ifndef OpenGLES}
-  const PoseStride = 10 * SizeOf(Single);
   var
     C: TShapePoseCache;
     P: TX3DShaderProgram;
@@ -512,7 +561,7 @@ var
     begin
       P.InstanceValues := Renderer.InstanceValues;
       try
-        Shader.SetDynamicUniforms(P, False);
+        Shader.SetDynamicUniforms(P, False, CameraDepthProgram);
         BoundTextureUnits := UniformTextureBase;
         P.SetupUniforms(BoundTextureUnits);
       finally
@@ -557,14 +606,11 @@ var
       end;
     end;
 
-    if C.PoseFrame <> Frame then
+    AdvancePoseFrame(C, Frame);
+    if CameraDepthProgram then
     begin
-      C.PoseFrame := Frame;
-      if C.PosePending then
-      begin
-        C.PoseRead := 1 - C.PoseRead;
-        C.PosePending := false;
-      end;
+      if Decision.Capture then Inc(Renderer.CameraDepthCapture)
+      else Inc(Renderer.CameraDepthReplay);
     end;
     if Decision.Capture then
     begin
@@ -657,7 +703,9 @@ var
         TRenderer.ActiveTexture(UnitIndex);
         Result:=Result+'|tex'+IntToStr(UnitIndex);
         TextureKind(GL_TEXTURE_BINDING_2D,GL_TEXTURE_2D);
-        TextureKind(GL_TEXTURE_BINDING_CUBE_MAP,GL_TEXTURE_CUBE_MAP_POSITIVE_X);
+        if (CurrentMeshShader=nil) or CurrentMeshShader.WarmupUsesCubeSampler then
+          TextureKind(GL_TEXTURE_BINDING_CUBE_MAP,GL_TEXTURE_CUBE_MAP_POSITIVE_X)
+        else Result:=Result+',0';
         {$ifndef OpenGLES}
         TextureKind(GL_TEXTURE_BINDING_3D,GL_TEXTURE_3D);
         {$endif}
@@ -724,7 +772,9 @@ begin
 
   if ProfileSharedEffects then ProfileStarted := Timer;
   try
-  RenderCoordinateBegin;
+    WarmupLinkPending := false;
+    RenderCoordinateBegin;
+    if WarmupLinkPending then Exit;
   if ProfileSharedEffects then begin
     MeshBeginSeconds := MeshBeginSeconds + TimerSeconds(Timer, ProfileStarted);
     ProfileStarted := Timer;
@@ -760,155 +810,167 @@ begin
           WarmKey:=IntToStr(PtrUInt(CurrentMeshShader))+'|'+WarmKey;
         if not ResourceWarmupAllows(WarmKeys,WarmKey) then Exit;
       end;
-      { Initialize vertex arrays that we we will use with indexed nodes. }
-      if Vbo[vtCoordinate] <> GLObjectNone then
-        RenderContext.BindBuffer[btArray] := Vbo[vtCoordinate];
-
-      {$ifdef OpenGLES}
-      Assert(CurrentMeshShader <> nil, 'OpenGL ES 2.0 rendering must go through shaders');
-      {$else}
-      if not GLFeatures.EnableFixedFunction then
-        Assert(CurrentMeshShader <> nil, 'All rendering must go through shaders when GLFeatures.EnableFixedFunction = false');
-      {$endif}
-
-      if CurrentMeshShader <> nil then
+      {$ifndef OpenGLES}
+      if ReadyDepthVbo <> GLObjectNone then
       begin
         CurrentMeshShader.UniformCastle_ModelViewMatrix.SetValue(ShapeModelView);
-        { Effects that need stable world positions must not reconstruct them
-          from a rounded, camera-rotated eye position. No work for shaders
-          that do not use this optional uniform. }
-        if CurrentMeshShader.UniformCastle_ModelMatrix.Location <> GLUniformLocationNone then
-          CurrentMeshShader.UniformCastle_ModelMatrix.SetValue(
-            Shader.SceneTransform * ResolveInstanceTransform(Renderer.InstanceValues,Shape,Shape.State.Transformation.Transform));
-        if (CurrentMeshShader.UniformCastle_ScreenEmission.Location <> GLUniformLocationNone) and
-           (CurrentMeshShader.ScreenEmissionEnabled <> RenderContext.WriteScreenEmission) then
-        begin
-          CurrentMeshShader.ScreenEmissionEnabled := RenderContext.WriteScreenEmission;
-          CurrentMeshShader.UniformCastle_ScreenEmission.SetValue(CurrentMeshShader.ScreenEmissionEnabled);
-        end;
         CurrentMeshShader.UniformCastle_ProjectionMatrix.SetValue(RenderContext.ProjectionMatrix);
-        if Shader.NeedsNormals then
-          CurrentMeshShader.SetNormalMatrix(ShapeModelView);
-
-        FinalizeLightingModel;
-
-        if not DeformationUniformsSkipped then BindSourceCoordinates;
+        RenderContext.BindBuffer[btArray] := ReadyDepthVbo;
+        CurrentMeshShader.AttributeCastle_Vertex.EnableArrayVector3(Vao, PoseStride, 0);
         TrackAttribute(CurrentMeshShader.AttributeCastle_Vertex);
-        if Shader.NeedsNormals then TrackAttribute(CurrentMeshShader.AttributeCastle_Normal);
-        if Arrays.HasTangent then TrackAttribute(CurrentMeshShader.AttributeCastle_Tangent);
       end else
+      {$endif}
       begin
-        { set fixed-function parameters }
-        {$ifndef OpenGLES}
-        glEnableClientState(GL_VERTEX_ARRAY);
-        glVertexPointer(3, GL_FLOAT, Arrays.CoordinateSize, Arrays.Position);
+        { Initialize vertex arrays that we will use with indexed nodes. }
+        if Vbo[vtCoordinate] <> GLObjectNone then
+          RenderContext.BindBuffer[btArray] := Vbo[vtCoordinate];
 
-        if Shader.NeedsNormals then
+        {$ifdef OpenGLES}
+        Assert(CurrentMeshShader <> nil, 'OpenGL ES 2.0 rendering must go through shaders');
+        {$else}
+        if not GLFeatures.EnableFixedFunction then
+          Assert(CurrentMeshShader <> nil, 'All rendering must go through shaders when GLFeatures.EnableFixedFunction = false');
+        {$endif}
+
+        if CurrentMeshShader <> nil then
         begin
-          glEnableClientState(GL_NORMAL_ARRAY);
-          glNormalPointer(GL_FLOAT, Arrays.CoordinateSize, Arrays.Normal);
-        end;
-        {$endif not OpenGLES}
-      end;
-
-      if Vbo[vtAttribute] <> GLObjectNone then
-        RenderContext.BindBuffer[btArray] := Vbo[vtAttribute];
-
-      if CurrentMeshShader <> nil then
-      begin
-        if PerVertexColor then
-        begin
-          Assert(Arrays.ColorType <> ctNone);
-          case Arrays.ColorType of
-            ctRgb     : CurrentMeshShader.AttributeCastle_ColorPerVertex.EnableArrayVector3(Vao, Arrays.AttributeSize, PtrUInt(Arrays.ColorRgb));
-            ctRgbAlpha: CurrentMeshShader.AttributeCastle_ColorPerVertex.EnableArrayVector4(Vao, Arrays.AttributeSize, PtrUInt(Arrays.ColorRgbAlpha));
-            else ;
-          end;
-          TrackAttribute(CurrentMeshShader.AttributeCastle_ColorPerVertex);
-        end;
-
-        if Arrays.HasFogCoord then
-        begin
-          CurrentMeshShader.AttributeCastle_FogCoord.EnableArraySingle(Vao, Arrays.AttributeSize, PtrUInt(Arrays.FogCoord));
-          TrackAttribute(CurrentMeshShader.AttributeCastle_FogCoord);
-        end;
-
-        if Shader.NeedsSkinWeightsJoints then
-        begin
-          { We should only has Shader.NeedsSkinWeightsJoints if
-            Shape.Geometry.SkinWeightsJoints returned true in
-            TSkinnedRenderer.RenderCoordinateBegin. }
-          Assert(Arrays.HasSkinWeights0);
-          Assert(Arrays.HasSkinJoints0);
-          CurrentMeshShader.AttributeCastle_SkinWeights0.EnableArrayVector4(Vao, Arrays.AttributeSize, PtrUInt(Arrays.SkinWeights0));
-          CurrentMeshShader.AttributeCastle_SkinJoints0.EnableArrayVector4(Vao, Arrays.AttributeSize, PtrUInt(Arrays.SkinJoints0));
-          TrackAttribute(CurrentMeshShader.AttributeCastle_SkinWeights0);
-          TrackAttribute(CurrentMeshShader.AttributeCastle_SkinJoints0);
-        end;
-
-        for I := 0 to Arrays.TexCoords.Count - 1 do
-          if (Arrays.TexCoords[I] <> nil) and
-             (Arrays.TexCoords[I].Generation = tgExplicit) then
+          CurrentMeshShader.UniformCastle_ModelViewMatrix.SetValue(ShapeModelView);
+          { Effects that need stable world positions must not reconstruct them
+            from a rounded, camera-rotated eye position. No work for shaders
+            that do not use this optional uniform. }
+          if CurrentMeshShader.UniformCastle_ModelMatrix.Location <> GLUniformLocationNone then
+            CurrentMeshShader.UniformCastle_ModelMatrix.SetValue(
+              Shader.SceneTransform * ResolveInstanceTransform(Renderer.InstanceValues,Shape,Shape.State.Transformation.Transform));
+          if (CurrentMeshShader.UniformCastle_ScreenEmission.Location <> GLUniformLocationNone) and
+             (CurrentMeshShader.ScreenEmissionEnabled <> RenderContext.WriteScreenEmission) then
           begin
-            TexCoordAttrib := CurrentMeshShader.TextureCoordinateAttribute(I);
-            if TexCoordAttrib.Location = -1 then Continue;
-            TexCoordAttrib.EnableArray(Vao, 0, Arrays.TexCoords[I].Dimensions, GL_FLOAT, GL_FALSE,
-              Arrays.AttributeSize, PtrUInt(Arrays.TexCoord(I, 0)));
-            TrackAttribute(TexCoordAttrib);
+            CurrentMeshShader.ScreenEmissionEnabled := RenderContext.WriteScreenEmission;
+            CurrentMeshShader.UniformCastle_ScreenEmission.SetValue(CurrentMeshShader.ScreenEmissionEnabled);
           end;
-      end else
-      begin
-        { set fixed-function parameters }
-        {$ifndef OpenGLES}
-        if PerVertexColor then
-        begin
-          Assert(Arrays.ColorType <> ctNone);
-          glEnableClientState(GL_COLOR_ARRAY);
-          case Arrays.ColorType of
-            ctRgb     : glColorPointer(3, GL_FLOAT, Arrays.AttributeSize, Arrays.ColorRgb);
-            ctRgbAlpha: glColorPointer(4, GL_FLOAT, Arrays.AttributeSize, Arrays.ColorRgbAlpha);
-            else ;
-          end;
+          CurrentMeshShader.UniformCastle_ProjectionMatrix.SetValue(RenderContext.ProjectionMatrix);
+          if Shader.NeedsNormals then
+            CurrentMeshShader.SetNormalMatrix(ShapeModelView);
+
+          if not CameraDepthProgram then FinalizeLightingModel;
+
+          if not DeformationUniformsSkipped then BindSourceCoordinates;
+          TrackAttribute(CurrentMeshShader.AttributeCastle_Vertex);
+          if Shader.NeedsNormals then TrackAttribute(CurrentMeshShader.AttributeCastle_Normal);
+          if Arrays.HasTangent then TrackAttribute(CurrentMeshShader.AttributeCastle_Tangent);
         end else
-        if (RenderOptions.Mode = rmFull) and Arrays.ForceUnlit then
-          glColorv(Arrays.ForcedUnlitColor);
-
-        { Note: For simplicity, we no longer support fog coordinate in fixed-function.
-          We avoid extra alternative code path for GL_EXT_fog_coord or GL_version_1_4 that made it core.
-        if Arrays.HasFogCoord and GLFeatures.EXT_fog_coord then
         begin
-          glEnableClientState(GL_FOG_COORDINATE_ARRAY_EXT);
-          glFogCoordPointerEXT(GL_FLOAT, Arrays.AttributeSize, Arrays.FogCoord);
+          { set fixed-function parameters }
+          {$ifndef OpenGLES}
+          glEnableClientState(GL_VERTEX_ARRAY);
+          glVertexPointer(3, GL_FLOAT, Arrays.CoordinateSize, Arrays.Position);
+
+          if Shader.NeedsNormals then
+          begin
+            glEnableClientState(GL_NORMAL_ARRAY);
+            glNormalPointer(GL_FLOAT, Arrays.CoordinateSize, Arrays.Normal);
+          end;
+          {$endif not OpenGLES}
         end;
-        }
 
-        if GLFeatures.UseMultiTexturing then
+        if Vbo[vtAttribute] <> GLObjectNone then
+          RenderContext.BindBuffer[btArray] := Vbo[vtAttribute];
+
+        if CurrentMeshShader <> nil then
         begin
+          if PerVertexColor then
+          begin
+            Assert(Arrays.ColorType <> ctNone);
+            case Arrays.ColorType of
+              ctRgb     : CurrentMeshShader.AttributeCastle_ColorPerVertex.EnableArrayVector3(Vao, Arrays.AttributeSize, PtrUInt(Arrays.ColorRgb));
+              ctRgbAlpha: CurrentMeshShader.AttributeCastle_ColorPerVertex.EnableArrayVector4(Vao, Arrays.AttributeSize, PtrUInt(Arrays.ColorRgbAlpha));
+              else ;
+            end;
+            TrackAttribute(CurrentMeshShader.AttributeCastle_ColorPerVertex);
+          end;
+
+          if Arrays.HasFogCoord then
+          begin
+            CurrentMeshShader.AttributeCastle_FogCoord.EnableArraySingle(Vao, Arrays.AttributeSize, PtrUInt(Arrays.FogCoord));
+            TrackAttribute(CurrentMeshShader.AttributeCastle_FogCoord);
+          end;
+
+          if Shader.NeedsSkinWeightsJoints then
+          begin
+            { We should only has Shader.NeedsSkinWeightsJoints if
+              Shape.Geometry.SkinWeightsJoints returned true in
+              TSkinnedRenderer.RenderCoordinateBegin. }
+            Assert(Arrays.HasSkinWeights0);
+            Assert(Arrays.HasSkinJoints0);
+            CurrentMeshShader.AttributeCastle_SkinWeights0.EnableArrayVector4(Vao, Arrays.AttributeSize, PtrUInt(Arrays.SkinWeights0));
+            CurrentMeshShader.AttributeCastle_SkinJoints0.EnableArrayVector4(Vao, Arrays.AttributeSize, PtrUInt(Arrays.SkinJoints0));
+            TrackAttribute(CurrentMeshShader.AttributeCastle_SkinWeights0);
+            TrackAttribute(CurrentMeshShader.AttributeCastle_SkinJoints0);
+          end;
+
           for I := 0 to Arrays.TexCoords.Count - 1 do
             if (Arrays.TexCoords[I] <> nil) and
                (Arrays.TexCoords[I].Generation = tgExplicit) then
             begin
-              glClientActiveTexture(GL_TEXTURE0 + I);
-              glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-              glTexCoordPointer(Arrays.TexCoords[I].Dimensions, GL_FLOAT,
-                Arrays.AttributeSize, Arrays.TexCoord(I, 0));
+              TexCoordAttrib := CurrentMeshShader.TextureCoordinateAttribute(I);
+              if TexCoordAttrib.Location = -1 then Continue;
+              TexCoordAttrib.EnableArray(Vao, 0, Arrays.TexCoords[I].Dimensions, GL_FLOAT, GL_FALSE,
+                Arrays.AttributeSize, PtrUInt(Arrays.TexCoord(I, 0)));
+              TrackAttribute(TexCoordAttrib);
             end;
         end else
-        if (Arrays.TexCoords.Count <> 0) and
-           (Arrays.TexCoords[0] <> nil) and
-           (Arrays.TexCoords[0].Generation = tgExplicit) then
         begin
-          glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-          glTexCoordPointer(Arrays.TexCoords[0].Dimensions, GL_FLOAT,
-            Arrays.AttributeSize, Arrays.TexCoord(0, 0));
-        end;
-        {$endif not OpenGLES}
-      end;
+          { set fixed-function parameters }
+          {$ifndef OpenGLES}
+          if PerVertexColor then
+          begin
+            Assert(Arrays.ColorType <> ctNone);
+            glEnableClientState(GL_COLOR_ARRAY);
+            case Arrays.ColorType of
+              ctRgb     : glColorPointer(3, GL_FLOAT, Arrays.AttributeSize, Arrays.ColorRgb);
+              ctRgbAlpha: glColorPointer(4, GL_FLOAT, Arrays.AttributeSize, Arrays.ColorRgbAlpha);
+              else ;
+            end;
+          end else
+          if (RenderOptions.Mode = rmFull) and Arrays.ForceUnlit then
+            glColorv(Arrays.ForcedUnlitColor);
 
-      { We know now that CurrentMeshShader is the program set by
-        TShaderCoordinateRenderer.RenderCoordinateBegin }
-      if (Arrays.Attribs.Count <> 0) and (CurrentMeshShader <> nil) then
-        EnableVertexAttrib(CurrentMeshShader);
+          { Note: For simplicity, we no longer support fog coordinate in fixed-function.
+            We avoid extra alternative code path for GL_EXT_fog_coord or GL_version_1_4 that made it core.
+          if Arrays.HasFogCoord and GLFeatures.EXT_fog_coord then
+          begin
+            glEnableClientState(GL_FOG_COORDINATE_ARRAY_EXT);
+            glFogCoordPointerEXT(GL_FLOAT, Arrays.AttributeSize, Arrays.FogCoord);
+          end;
+          }
+
+          if GLFeatures.UseMultiTexturing then
+          begin
+            for I := 0 to Arrays.TexCoords.Count - 1 do
+              if (Arrays.TexCoords[I] <> nil) and
+                 (Arrays.TexCoords[I].Generation = tgExplicit) then
+              begin
+                glClientActiveTexture(GL_TEXTURE0 + I);
+                glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+                glTexCoordPointer(Arrays.TexCoords[I].Dimensions, GL_FLOAT,
+                  Arrays.AttributeSize, Arrays.TexCoord(I, 0));
+              end;
+          end else
+          if (Arrays.TexCoords.Count <> 0) and
+             (Arrays.TexCoords[0] <> nil) and
+             (Arrays.TexCoords[0].Generation = tgExplicit) then
+          begin
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+            glTexCoordPointer(Arrays.TexCoords[0].Dimensions, GL_FLOAT,
+              Arrays.AttributeSize, Arrays.TexCoord(0, 0));
+          end;
+          {$endif not OpenGLES}
+        end;
+
+        { We know now that CurrentMeshShader is the program set by
+          TShaderCoordinateRenderer.RenderCoordinateBegin }
+        if (Arrays.Attribs.Count <> 0) and (CurrentMeshShader <> nil) then
+          EnableVertexAttrib(CurrentMeshShader);
+      end;
 
       {$ifdef REZVIVO_STARTUP_TIMING}
       TimingStart := GetTickCount64;
@@ -917,7 +979,7 @@ begin
         MeshAttributesSeconds := MeshAttributesSeconds + TimerSeconds(Timer, ProfileStarted);
         ProfileStarted := Timer;
       end;
-      PrepareCachedPose;
+      if ReadyDepthVbo = GLObjectNone then PrepareCachedPose;
       if ProfileSharedEffects then begin
         MeshPoseSeconds := MeshPoseSeconds + TimerSeconds(Timer, ProfileStarted);
         ProfileStarted := Timer;
@@ -1567,6 +1629,35 @@ end;
 
 { TShaderCoordinateRenderer -------------------------------------------------- }
 
+{ Borrow only a fully linked depth executable for this exact shader ABI.
+  This lookup never evicts the colour cache, links a shader or retains a
+  borrowed GL object across calls. Shadow variants are warmed at load. }
+function PreparedCameraDepth(const Shader: TShader; const Shape: TX3DRendererShape;
+  const Pass: TTotalRenderingPass): TX3DShaderProgram;
+var
+  Key: TShaderCodeHash;
+  Entry: TShaderProgramCache;
+  ShadowSlot: Integer;
+  I: Integer;
+begin
+  Result := nil;
+  if not Shader.CameraDepthHash(Key) then Exit;
+  ShadowSlot := Pass + (High(TTotalRenderingPass) + 1) div 2;
+  if ShadowSlot <= High(TTotalRenderingPass) then
+  begin
+    Entry := Shape.ProgramCache[ShadowSlot];
+    if (Entry <> nil) and Entry.MatchesHash(Key) and
+       (Entry.ShaderProgram <> nil) and Entry.ShaderProgram.OpaqueDepthProgram then
+      Exit(Entry.ShaderProgram);
+  end;
+  for I := 0 to RendererCache.ProgramCaches.Count - 1 do
+  begin
+    Entry := RendererCache.ProgramCaches[I];
+    if (Entry.Hash = Key) and (Entry.ShaderProgram <> nil) and
+       Entry.ShaderProgram.OpaqueDepthProgram then Exit(Entry.ShaderProgram);
+  end;
+end;
+
 procedure TShaderCoordinateRenderer.RenderCoordinateBegin;
 
   function CacheEffectEnabled: Boolean;
@@ -1688,52 +1779,77 @@ begin
     begin
       Pass := Renderer.FPass;
 
-      { calculate and use Shape.ProgramCache[Pass].ShaderProgram }
-      if (Shape.ProgramCache[Pass] = nil) or
-         (not(Shape.ProgramCache[Pass].Hash = Shader.CodeHash)) then
+      CurrentX3DProgram := nil;
+      if Renderer.CameraDepthOnly then
       begin
-        if LogRenderer then
-          WritelnLog('GLSL', 'Creating shaders for shape "%s" (new: %s, pass: %d)', [
-            Shape.NiceName,
-            BoolToStr((Shape.ProgramCache[Pass] = nil) or
-                      (Shape.ProgramCache[Pass].ShaderProgram = nil), true),
-            Pass
-          ]);
-
-        if (Renderer.InstanceValues<>nil)or(Length(Shape.ProgramCacheVariants[Pass])<>0)then begin
-          if Length(Shape.ProgramCacheVariants[Pass])=0 then
-            SetLength(Shape.ProgramCacheVariants[Pass],8);
-          NextProgramCache:=nil;
-          for VariantIndex:=0 to High(Shape.ProgramCacheVariants[Pass])do
-            if(Shape.ProgramCacheVariants[Pass][VariantIndex]<>nil)and
-              (Shape.ProgramCacheVariants[Pass][VariantIndex].Hash=Shader.CodeHash)then begin
-              NextProgramCache:=Shape.ProgramCacheVariants[Pass][VariantIndex];
-              for VariantShift:=VariantIndex+1 to High(Shape.ProgramCacheVariants[Pass])do
-                Shape.ProgramCacheVariants[Pass][VariantShift-1]:=Shape.ProgramCacheVariants[Pass][VariantShift];
-              Shape.ProgramCacheVariants[Pass][High(Shape.ProgramCacheVariants[Pass])]:=nil;
-              Break;
-            end;
-          { Link first: an unsupported batch must leave all old owners intact. }
-          if NextProgramCache=nil then
-            NextProgramCache:=RendererCache.Program_IncReference(Shader,Shape.NiceName);
-          if Shape.ProgramCache[Pass]<>nil then begin
-            VariantIndex:=High(Shape.ProgramCacheVariants[Pass]);
-            if Shape.ProgramCacheVariants[Pass][VariantIndex]<>nil then
-              RendererCache.Program_DecReference(Shape.ProgramCacheVariants[Pass][VariantIndex]);
-            for VariantShift:=VariantIndex downto 1 do
-              Shape.ProgramCacheVariants[Pass][VariantShift]:=Shape.ProgramCacheVariants[Pass][VariantShift-1];
-            Shape.ProgramCacheVariants[Pass][0]:=Shape.ProgramCache[Pass];
-          end;
-          Shape.ProgramCache[Pass]:=NextProgramCache;
-        end else begin
-          if Shape.ProgramCache[Pass]<>nil then
-            RendererCache.Program_DecReference(Shape.ProgramCache[Pass]);
-          Shape.ProgramCache[Pass]:=RendererCache.Program_IncReference(Shader,Shape.NiceName);
-        end;
+        CurrentX3DProgram := PreparedCameraDepth(Shader, Shape, Pass);
+        CameraDepthProgram := CurrentX3DProgram <> nil;
+        if CameraDepthProgram then Inc(Renderer.CameraDepthPrepared)
+        else Inc(Renderer.CameraDepthFallback);
       end;
+      if CameraDepthProgram and SelectReadyDepth(CurrentX3DProgram) then Exit;
+      if CurrentX3DProgram = nil then
+      begin
+        { calculate and use Shape.ProgramCache[Pass].ShaderProgram }
+        if (Shape.ProgramCache[Pass] = nil) or
+           (not(Shape.ProgramCache[Pass].Hash = Shader.CodeHash)) then
+        begin
+          if LogRenderer then
+            WritelnLog('GLSL', 'Creating shaders for shape "%s" (new: %s, pass: %d)', [
+              Shape.NiceName,
+              BoolToStr((Shape.ProgramCache[Pass] = nil) or
+                        (Shape.ProgramCache[Pass].ShaderProgram = nil), true),
+              Pass
+            ]);
 
-      Assert(Shape.ProgramCache[Pass] <> nil);
-      CurrentX3DProgram := Shape.ProgramCache[Pass].ShaderProgram;
+          if (Renderer.InstanceValues<>nil)or(Length(Shape.ProgramCacheVariants[Pass])<>0)then begin
+            if Length(Shape.ProgramCacheVariants[Pass])=0 then
+              SetLength(Shape.ProgramCacheVariants[Pass],8);
+            NextProgramCache:=nil;
+            for VariantIndex:=0 to High(Shape.ProgramCacheVariants[Pass])do
+              if(Shape.ProgramCacheVariants[Pass][VariantIndex]<>nil)and
+                (Shape.ProgramCacheVariants[Pass][VariantIndex].Hash=Shader.CodeHash)then begin
+                NextProgramCache:=Shape.ProgramCacheVariants[Pass][VariantIndex];
+                for VariantShift:=VariantIndex+1 to High(Shape.ProgramCacheVariants[Pass])do
+                  Shape.ProgramCacheVariants[Pass][VariantShift-1]:=Shape.ProgramCacheVariants[Pass][VariantShift];
+                Shape.ProgramCacheVariants[Pass][High(Shape.ProgramCacheVariants[Pass])]:=nil;
+                Break;
+              end;
+            { Link first: an unsupported batch must leave all old owners intact. }
+            if NextProgramCache=nil then
+              NextProgramCache:=RendererCache.Program_IncReference(Shader,Shape.NiceName);
+            if NextProgramCache = nil then
+            begin
+              WarmupLinkPending := true;
+              ResourceWarmupLinkPending;
+              Exit;
+            end;
+            if Shape.ProgramCache[Pass]<>nil then begin
+              VariantIndex:=High(Shape.ProgramCacheVariants[Pass]);
+              if Shape.ProgramCacheVariants[Pass][VariantIndex]<>nil then
+                RendererCache.Program_DecReference(Shape.ProgramCacheVariants[Pass][VariantIndex]);
+              for VariantShift:=VariantIndex downto 1 do
+                Shape.ProgramCacheVariants[Pass][VariantShift]:=Shape.ProgramCacheVariants[Pass][VariantShift-1];
+              Shape.ProgramCacheVariants[Pass][0]:=Shape.ProgramCache[Pass];
+            end;
+            Shape.ProgramCache[Pass]:=NextProgramCache;
+          end else begin
+            NextProgramCache:=RendererCache.Program_IncReference(Shader,Shape.NiceName);
+            if NextProgramCache = nil then
+            begin
+              WarmupLinkPending := true;
+              ResourceWarmupLinkPending;
+              Exit;
+            end;
+            if Shape.ProgramCache[Pass]<>nil then
+              RendererCache.Program_DecReference(Shape.ProgramCache[Pass]);
+            Shape.ProgramCache[Pass]:=NextProgramCache;
+          end;
+        end;
+
+        Assert(Shape.ProgramCache[Pass] <> nil);
+        CurrentX3DProgram := Shape.ProgramCache[Pass].ShaderProgram;
+      end;
       CurrentMeshShader := CurrentX3DProgram;
       if not GLFeatures.EnableFixedFunction then
         Assert(CurrentX3DProgram <> nil, 'Shader is not initialized, but it has to be (creation of fallback shaders failed?)');
@@ -1745,7 +1861,7 @@ begin
         DeformationUniformsSkipped :=
           CachedPoseDecision(CurrentX3DProgram).SkipDeformationUniforms;
         try
-          Shader.SetDynamicUniforms(CurrentX3DProgram, DeformationUniformsSkipped);
+          Shader.SetDynamicUniforms(CurrentX3DProgram, DeformationUniformsSkipped, CameraDepthProgram);
         except
           CurrentX3DProgram.InstanceValues := nil;
           raise;

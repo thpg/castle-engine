@@ -191,6 +191,9 @@ type
       disables cross-load certification on unsupported backends. }
     WarmupSourceKey: String;
     ActiveUniformsOnly: Boolean;
+    { Set from the final source, after effect plugs have had a chance to
+      veto the opaque path with discard or gl_FragDepth. }
+    OpaqueDepthProgram, PositionOnlyReplay: Boolean;
     CachedDeformation: Boolean;
     CachedDeformationReady: Boolean;
     CachedDeformationFused: Boolean;
@@ -371,6 +374,7 @@ type
     FLightingModel: TLightingModel;
     FAlphaTest: Boolean;
     FDepthOnly,FVarianceShadowMap: Boolean;
+    FPostPoseEffect: Boolean;
     FCacheDeformation, FCacheDeformationTangents: Boolean;
     FCacheDeformationReady: Boolean;
     FCacheDeformationFused: Boolean;
@@ -563,7 +567,7 @@ type
     { Add fragment and vertex shader code, link.
       @raises EGLSLError In case of troubles with linking. }
     procedure LinkProgram(AProgram: TX3DShaderProgram;
-      const ShapeNiceName: String; const FindResident: TFindResidentShaderProgram = nil);
+      const ShapeNiceName: String; const FindResident: TFindResidentShaderProgram = nil; AllowDeferredLink:Boolean=false);
 
     { Add a fallback vertex + fragment shader code and link.
       Use this when normal LinkProgram failed, but you want to have
@@ -579,6 +583,7 @@ type
       It can be used to decide when the shader GLSL program needs
       to be regenerated, shared etc. }
     function CodeHash: TShaderCodeHash;
+    function CameraDepthHash(out Value: TShaderCodeHash): Boolean;
 
     procedure EnableTexture(const TextureUnit: Cardinal;
       const TextureType: TTextureType; const Node: TAbstractSingleTextureNode;
@@ -681,7 +686,8 @@ type
       (because changes to their values may happen at any time,
       and they do not cause rebuilding the shader). }
     procedure SetDynamicUniforms(AProgram: TX3DShaderProgram;
-      const SkipDeformationUniforms: Boolean = False);
+      const SkipDeformationUniforms: Boolean = False;
+      const CameraDepth: Boolean = False);
 
     { Add a screen effect GLSL code. }
     procedure AddScreenEffectCode(const Depth: boolean);
@@ -784,7 +790,7 @@ uses SysUtils, StrUtils, CastleTimeUtils,
   {$ifdef OpenGLES} CastleGLES, {$else} CastleGL, {$endif}
   CastleGLUtils, CastleLog, CastleGLVersion, CastleInternalScreenEffects,
   CastleScreenEffects, CastleInternalX3DLexer, CastleInternalGLUtils
-  {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}, MD5{$endif};
+  {$if defined(FPC) and not defined(OpenGLES)}, MD5{$endif};
 
 {$define read_implementation}
 {$I castlerendererinternalshader_hash.inc}
@@ -1781,6 +1787,7 @@ begin
   SkinJointTextureUnit := -1;
   FAlphaTest := false;
   FDepthOnly := false;FVarianceShadowMap:=False;
+  FPostPoseEffect := False;
   FCacheDeformation := false;
   FCacheDeformationReady := false;
   FCacheDeformationFused := false;
@@ -2000,6 +2007,14 @@ procedure TShader.EffectsGenerateCode(Effects: TX3DNodeList;
       Contents: String;
     begin
       Contents := Part.Contents;
+      { Object-space plugs are baked into the pose. A custom eye-space
+        modifier or a geometry stage still needs its own executable.
+        The standard read-only eye-space hooks only produce varyings. }
+      if (Part.ShaderType = stVertex) and
+         ((Pos('gl_Position',Contents) <> 0) or
+          (Pos('PLUG_vertex_eye_space',StringReplace(Contents,
+            'PLUG_vertex_eye_space(const vec4 ', '', [rfReplaceAll])) <> 0)) then
+        FPostPoseEffect := True;
       { A custom cutout or depth-writing fragment effect affects the shadow
         silhouette. Decide only while linking, and retain its full program. }
       if FDepthOnly and (Part.ShaderType = stFragment) and
@@ -2082,7 +2097,7 @@ begin
 end;
 
 procedure TShader.LinkProgram(AProgram: TX3DShaderProgram;
-  const ShapeNiceName: String; const FindResident: TFindResidentShaderProgram);
+  const ShapeNiceName: String; const FindResident: TFindResidentShaderProgram; AllowDeferredLink:Boolean);
 var
   TextureApply, TextureColorDeclare, TextureCoordInitialize, TextureCoordMatrix,
     TextureAttributeDeclare, TextureVaryingDeclareVertex,
@@ -2740,12 +2755,12 @@ var
 
 var
   ShaderType: TShaderType;
-  CacheKey, ProbePath: String;
+  CacheKey, ProbePath, SubmittedKey: String;
   LoadedBinary: Boolean;
   PrepareTick, PrepareMs: QWord;
   SurfacePart: Integer;
   SourcePart: Integer;
-  {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
+  {$if defined(FPC) and not defined(OpenGLES)}
   CachePart: Integer;
   {$endif}
 begin
@@ -2847,6 +2862,10 @@ begin
       Source[stFragment].Add('void main(void) { gl_FragColor=vec4(gl_FragCoord.z,gl_FragCoord.z*gl_FragCoord.z,0.0,1.0); }')
     else Source[stFragment].Add('void main(void) { gl_FragColor = vec4(1.0); }');
     Define('CASTLE_SHADOW_DEPTH', stVertex, true);
+    AProgram.OpaqueDepthProgram := not FVarianceShadowMap;
+    AProgram.PositionOnlyReplay := AProgram.OpaqueDepthProgram and
+      AProgram.CachedDeformation and (InstanceBindingKey = '') and
+      not FPostPoseEffect and (Source[stGeometry].Count = 0);
     AProgram.ActiveUniformsOnly := True;
   end;
 
@@ -2889,7 +2908,7 @@ begin
       end;
     end;
     CacheKey := '';
-    {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
+    {$if defined(FPC) and not defined(OpenGLES)}
     { Shared effects normally reuse the resident program above this layer.
       This disk cache also reuses compiled code across graphics contexts,
       keyed by final source rather than an effect node's identity. }
@@ -2913,13 +2932,23 @@ begin
       for CachePart := 0 to Source[ShaderType].Count - 1 do
         CacheKey := CacheKey + ':' + MD5Print(MD5String(Source[ShaderType][CachePart]));
     end;
+    SubmittedKey:=AProgram.WarmupSourceKey;
     AProgram.WarmupSourceKey:=MD5Print(MD5String(CacheKey+
       ':batch'+IntToStr(Ord(AProgram.InstanceBatchProgram))+
       ':capture'+IntToStr(Ord(AProgram.CachedDeformation and not AProgram.CachedDeformationReady and not AProgram.CachedDeformationFused))+
       ':padded'+IntToStr(Ord(InstanceBindingKey<>''))));
     {$endif}
-    LoadedBinary := AProgram.TryLoadBinaryCache(CacheKey);
-    {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
+    { Recompose with this draw's live uniform sources. A pending GL
+      executable owns no shape pointers. Guard against different final GLSL
+      under a fast key before reusing its attached sources and feedback. }
+    if AProgram.LinkSubmitted and (SubmittedKey<>AProgram.WarmupSourceKey) then
+    begin
+      WritelnLog('ResourcePrepare','Rebuilding changed warmup source: %s',[AProgram.Name]);
+      AProgram.DetachAllShaders;
+      AllowDeferredLink:=false;
+    end;
+    LoadedBinary := not AProgram.LinkSubmitted and AProgram.TryLoadBinaryCache(CacheKey);
+    {$if defined(FPC) and not defined(OpenGLES)}
     ProbePath := GetEnvironmentVariable('REZVIVO_SHADER_DUMP');
     if (ProbePath <> '') and ForceDirectories(ProbePath) then
     begin
@@ -2930,7 +2959,7 @@ begin
         [ExtractFileName(ProbePath), BoolToStr(LoadedBinary, True), AProgram.Name]);
     end;
     {$endif}
-    if not LoadedBinary then
+    if not LoadedBinary and not AProgram.LinkSubmitted then
     begin
       for ShaderType := Low(ShaderType) to High(ShaderType) do
       begin
@@ -2949,6 +2978,10 @@ begin
         else AProgram.SetTransformFeedbackVaryings([
             'castle_CachedPosition', 'castle_CachedNormal', 'castle_CachedTangent']);
       {$endif}
+      { Keep aliasable native depth programs synchronous. Two distinct
+        shape hashes can collapse to one resident final depth source. }
+      if AllowDeferredLink and (ResidentSourceKey='') and ProgramIndependentOfNodes and
+         AProgram.SubmitWarmupLink and not AProgram.WarmupLinkReady then Exit;
     end;
     PrepareTick := GetTickCount64;
     AProgram.Link; { includes renderer uniform/attribute initialization on a cache hit }
@@ -3017,6 +3050,20 @@ begin
       Exit(I);
 end;
 
+const
+  DepthOnlyHashTag = 1543;
+
+function TShader.CameraDepthHash(out Value: TShaderCodeHash): Boolean;
+begin
+  { The colour variant must remain available, including its original key.
+    The opaque variant changes only this additive part of CodeHash. }
+  Result := not FDepthOnly and not FVarianceShadowMap and not FAlphaTest and
+    (SelectedNode = nil) and (ClipPlanesCount = 0);
+  if not Result then Exit;
+  Value := CodeHash;
+  Value.AddInteger(DepthOnlyHashTag);
+end;
+
 function TShader.CodeHash: TShaderCodeHash;
 
   { Add to FCodeHash some stuff that must be added at the end,
@@ -3051,7 +3098,7 @@ function TShader.CodeHash: TShaderCodeHash;
     FCodeHash.AddInteger(Ord(FCacheDeformationTangents) * 1567);
     FDepthOnly := FDepthOnly and not FAlphaTest and
       (SelectedNode = nil) and (ClipPlanesCount = 0);
-    FCodeHash.AddInteger(Ord(FDepthOnly) * 1543);
+    FCodeHash.AddInteger(Ord(FDepthOnly) * DepthOnlyHashTag);
     FCodeHash.AddInteger(Ord(FVarianceShadowMap) * 1571);
     FCodeHash.AddInteger(Ord(ShadowSampling) * 1009);
     FCodeHash.AddInteger(Ord(LightingModel) * 503);
@@ -3649,7 +3696,7 @@ begin
 end;
 
 procedure TShader.SetDynamicUniforms(AProgram: TX3DShaderProgram;
-  const SkipDeformationUniforms: Boolean);
+  const SkipDeformationUniforms, CameraDepth: Boolean);
 var
   I: Integer;
   Started, PartStarted: TTimerResult;
@@ -3663,11 +3710,12 @@ begin
     if TextureShaders[I] is TTextureShader then
       AProgram.ApplySharedEffects(TTextureShader(TextureShaders[I]).Node.FdEffects, SkipDeformationUniforms);
   if ProfileSharedEffects then PartStarted := Timer;
-  for I := 0 to LightShaders.Count - 1 do
-  begin
-    AProgram.ApplySharedEffects(LightShaders[I].Node.FdEffects, SkipDeformationUniforms);
-    LightShaders[I].SetDynamicUniforms(AProgram);
-  end;
+  if not CameraDepth then
+    for I := 0 to LightShaders.Count - 1 do
+    begin
+      AProgram.ApplySharedEffects(LightShaders[I].Node.FdEffects, SkipDeformationUniforms);
+      LightShaders[I].SetDynamicUniforms(AProgram);
+    end;
   if ProfileSharedEffects then begin
     LightUniformSeconds := LightUniformSeconds + TimerSeconds(Timer, PartStarted);
     PartStarted := Timer;
