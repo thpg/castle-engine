@@ -1583,7 +1583,12 @@ procedure TRenderer.RenderShapeTextures(const Shape: TX3DRendererShape;
       { If there is special texture like a normalmap, enable it. }
       BumpMappingEnable(Shape, RenderOptions, BoundTextureUnits, TexCoordsNeeded, Shader);
       SurfaceTexturesEnable(Shape, BoundTextureUnits, TexCoordsNeeded, Shader);
-    end;
+    end else
+    if not RenderOptions.Textures then
+      { The joint palette is geometry, not a surface map. Dropping the
+        palette would switch an animated mesh to the full uniform array
+        even on a GPU that needs this data in a texture. }
+      EnableSkinJointTexture(BoundTextureUnits, Shader);
 
     { Set alpha test state (shader and fixed-function) }
     if AlphaTest then

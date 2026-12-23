@@ -242,6 +242,11 @@ begin
       for I := 0 to vertices.Count - 1 do
         VerticesFaces[I] := TIntegerList.Create;
       Faces := TFaceList.Create;
+      { TStructList.Add increments Count directly. FPC otherwise reallocates
+        the whole array for each additional face. A valid indexed polygon
+        consumes at least three indices and one separator, except at EOF.
+        Malformed input with extra separators can still grow as before. }
+      Faces.Capacity := CoordIndex.Count div 4 + 1;
 
       { calculate Faces and VerticesFaces contents }
       CalculateFacesAndVerticesFaces;
