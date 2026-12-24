@@ -263,6 +263,7 @@ const
   {      GL_POLYGON_OFFSET_FILL  }
   GL_POLYGON_OFFSET_FACTOR = $8038;
   GL_TEXTURE_BINDING_2D = $8069;
+  {$ifdef ANDROID}GL_TEXTURE_INTERNAL_FORMAT = $1003;{$endif}
   GL_SAMPLE_BUFFERS = $80A8;
   GL_SAMPLES = $80A9;
   GL_SAMPLE_COVERAGE_VALUE = $80AA;
@@ -792,6 +793,7 @@ var
   glGetProgramBinary: procedure(prog:TGLuint; bufSize:TGLsizei; length:PGLsizei; binaryFormat:PGLenum; binary:pointer); {$ifdef windows}stdcall;{$else}cdecl;{$endif}
   glProgramBinary: procedure(prog:TGLuint; binaryFormat:TGLenum; binary:pointer; length:TGLsizei); {$ifdef windows}stdcall;{$else}cdecl;{$endif}
   glProgramParameteri: procedure(prog:TGLuint; pname:TGLenum; value:TGLint); {$ifdef windows}stdcall;{$else}cdecl;{$endif}
+  {$ifdef ANDROID}glGetTexLevelParameteriv: procedure(target:TGLenum; level:TGLint; pname:TGLenum; params:PGLint); cdecl;{$endif}
   glInvalidateFramebuffer: procedure(target:TGLenum; numAttachments:TGLsizei; attachments:PGLenum); {$ifdef windows}stdcall;{$else}cdecl;{$endif}
   glInvalidateSubFramebuffer: procedure(target:TGLenum; numAttachments:TGLsizei; attachments:PGLenum; x:TGLint; y:TGLint;
             width:TGLsizei; height:TGLsizei); {$ifdef windows}stdcall;{$else}cdecl;{$endif}
@@ -1707,6 +1709,7 @@ begin
   glGetProgramBinary := nil;
   glProgramBinary := nil;
   glProgramParameteri := nil;
+  {$ifdef ANDROID}glGetTexLevelParameteriv := nil;{$endif}
   glInvalidateFramebuffer := nil;
   glInvalidateSubFramebuffer := nil;
   glTexStorage2D := nil;
@@ -2017,6 +2020,7 @@ begin
   Pointer({$ifndef FPC}@{$endif} glGetProgramBinary) := MyGetProcAddress('glGetProgramBinary');
   Pointer({$ifndef FPC}@{$endif} glProgramBinary) := MyGetProcAddress('glProgramBinary');
   Pointer({$ifndef FPC}@{$endif} glProgramParameteri) := MyGetProcAddress('glProgramParameteri');
+  {$ifdef ANDROID}Pointer({$ifndef FPC}@{$endif} glGetTexLevelParameteriv) := MyGetProcAddress('glGetTexLevelParameteriv');{$endif}
   Pointer({$ifndef FPC}@{$endif} glInvalidateFramebuffer) := MyGetProcAddress('glInvalidateFramebuffer');
   Pointer({$ifndef FPC}@{$endif} glInvalidateSubFramebuffer) := MyGetProcAddress('glInvalidateSubFramebuffer');
   Pointer({$ifndef FPC}@{$endif} glTexStorage2D) := MyGetProcAddress('glTexStorage2D');

@@ -664,9 +664,23 @@ var
         {$ifndef OpenGLES}
         glGetTexLevelParameteriv(Target,0,GL_TEXTURE_INTERNAL_FORMAT,@Format);
         {$else}
+        {$ifdef ANDROID}
+        { Object names change with the upload order. Only level formats
+          are stable across different material instances and GL contexts. }
+        if GLVersion.AtLeast(3,1) and Assigned(glGetTexLevelParameteriv) then
+          glGetTexLevelParameteriv(Target,0,GL_TEXTURE_INTERNAL_FORMAT,@Format);
+        if Format=0 then begin
+          { Never let an unavailable format masquerade as an unbound
+            texture or a reusable draw from another context. }
+          if ResourceWarmupCapture<>nil then ResourceWarmupCapture.Add('!');
+          Result:=Result+',object-'+IntToStr(Name);
+          Exit;
+        end;
+        {$else}
         { GLES 2 has no level-format query. Be conservative there: the same
           texture object is reusable; distinct objects may warm separately. }
         Format:=Name;
+        {$endif}
         {$endif}
       end;
       Result:=Result+','+IntToStr(Format);
@@ -792,7 +806,7 @@ begin
         WarmKey:=WarmLayoutKey;
         ProgramKey:='';
         if WarmKeys<>nil then ProgramKey:=WarmProgram.WarmupKeyPrefix
-        {$ifndef OpenGLES}
+        {$if not defined(OpenGLES) or defined(ANDROID)}
         else if (CustomShaders<>nil)and(CurrentMeshShader=CustomShaders.Shader[Shader.AlphaTest])then begin
           { The shadow override owns both the executable and its drawn layouts.
             Reusing its depth layouts avoids one dummy draw per character. }

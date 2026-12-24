@@ -790,7 +790,7 @@ uses SysUtils, StrUtils, CastleTimeUtils,
   {$ifdef OpenGLES} CastleGLES, {$else} CastleGL, {$endif}
   CastleGLUtils, CastleLog, CastleGLVersion, CastleInternalScreenEffects,
   CastleScreenEffects, CastleInternalX3DLexer, CastleInternalGLUtils
-  {$if defined(FPC) and not defined(OpenGLES)}, MD5{$endif};
+  {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}, MD5{$endif};
 
 {$define read_implementation}
 {$I castlerendererinternalshader_hash.inc}
@@ -2760,7 +2760,7 @@ var
   PrepareTick, PrepareMs: QWord;
   SurfacePart: Integer;
   SourcePart: Integer;
-  {$if defined(FPC) and not defined(OpenGLES)}
+  {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
   CachePart: Integer;
   {$endif}
 begin
@@ -2908,7 +2908,7 @@ begin
       end;
     end;
     CacheKey := '';
-    {$if defined(FPC) and not defined(OpenGLES)}
+    {$if defined(FPC) and (not defined(OpenGLES) or defined(ANDROID))}
     { Shared effects normally reuse the resident program above this layer.
       This disk cache also reuses compiled code across graphics contexts,
       keyed by final source rather than an effect node's identity. }
