@@ -47,6 +47,9 @@ type
     ParentGroup: TStaticOcclusionGroup;
     QueryId: TGLQuery;
     QueryAsked: Boolean;
+    { The early collector and draw pass can consult the same GPU reply.
+      Valid only for the current issue of QueryId. }
+    QueryResultReady, QueryHit: Boolean;
     QueryFrame, EvaluatedFrame: Int64;
     EvaluatedFromParent: Boolean;
     QueryView, EvaluatedView: QWord;
