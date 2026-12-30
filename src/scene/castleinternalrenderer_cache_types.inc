@@ -248,6 +248,81 @@ var
   GroundUploadStarted: Boolean;
   {$endif}
 
+{$ifndef OpenGLES}
+{ Staged ground meshes can contain several million vertices. A partially
+  uploaded tile may leave the frustum before another draw. Retain at most
+  one transfer per GL context, and advance it even when the owner is culled.
+  This small list is render-thread-only, just like VBO creation and disposal.
+  Cache references are weak. Closing or invalidating a cache cancels its slot. }
+type
+  TGroundTransfer = record
+    Context: TRenderContext;
+    Owner: TShapeCache;
+  end;
+var
+  GroundTransfers: array of TGroundTransfer;
+
+function ActiveGroundTransfer: TShapeCache;
+var I: Integer;
+begin
+  for I := 0 to High(GroundTransfers) do
+    if GroundTransfers[I].Context = RenderContext then
+      Exit(GroundTransfers[I].Owner);
+  Result := nil;
+end;
+
+procedure RegisterGroundTransfer(const Owner: TShapeCache);
+var N: Integer;
+begin
+  Assert(ActiveGroundTransfer = nil);
+  N := Length(GroundTransfers);
+  SetLength(GroundTransfers, N + 1);
+  GroundTransfers[N].Context := RenderContext;
+  GroundTransfers[N].Owner := Owner;
+end;
+
+procedure UnregisterGroundTransfer(const Owner: TShapeCache);
+var I: Integer;
+begin
+  for I := High(GroundTransfers) downto 0 do
+    if GroundTransfers[I].Owner = Owner then
+    begin
+      GroundTransfers[I] := GroundTransfers[High(GroundTransfers)];
+      SetLength(GroundTransfers, High(GroundTransfers));
+      Exit;
+    end;
+end;
+
+procedure AdvanceGroundTransfer;
+var Owner: TShapeCache;
+begin
+  if (Length(GroundTransfers) = 0) or
+     (GroundUploadStarted and (GroundUploadFrame = TFramesPerSecond.RenderFrameId)) then Exit;
+  Owner := ActiveGroundTransfer;
+  if Owner <> nil then
+  begin
+    Assert(Owner.GroundUploadPending and (Owner.Arrays <> nil));
+    Owner.LoadArraysToVbo(False, True);
+  end;
+end;
+{$endif}
+
+function BeginGroundArrays: Boolean;
+var Frame: QWord;
+begin
+  Frame := TFramesPerSecond.RenderFrameId;
+  if GroundArraysBuildFrame = Frame then Exit(False);
+  {$ifndef OpenGLES}
+  { Also progress transfers in a surface-only pass without RenderBegin. }
+  AdvanceGroundTransfer;
+  if (ActiveGroundTransfer <> nil) or
+     (GroundUploadStarted and (GroundUploadFrame = Frame) and (GroundUploadRemaining = 0)) then
+    Exit(False);
+  {$endif}
+  GroundArraysBuildFrame := Frame;
+  Result := True;
+end;
+
 function NextDeformedTopologyId: QWord;
 begin
   Inc(LastDeformedTopologyId);
@@ -372,6 +447,15 @@ procedure TShapeCache.GLContextClose;
 var
   I: TVboType;
 begin
+  {$ifndef OpenGLES}
+  if GroundUploadPending then
+  begin
+    UnregisterGroundTransfer(Self);
+    { Partial arrays are not a valid draw or contact layout. A culled
+      shape may never be drawn again after invalidation. }
+    FreeAndNil(Arrays);
+  end;
+  {$endif}
   GroundUploadPending := False;
   FillChar(GroundUploadedBytes, SizeOf(GroundUploadedBytes), 0);
   DeformedTopologyId := NextDeformedTopologyId;
@@ -407,6 +491,15 @@ end;
 
 procedure TShapeCache.InvalidateVertexData(const Changed: TVboTypes);
 begin
+  {$ifndef OpenGLES}
+  if GroundUploadPending then
+  begin
+    UnregisterGroundTransfer(Self);
+    { Partial arrays are not a valid draw or contact layout. A culled
+      shape may never be drawn again after invalidation. }
+    FreeAndNil(Arrays);
+  end;
+  {$endif}
   GroundUploadPending := False;
   FillChar(GroundUploadedBytes, SizeOf(GroundUploadedBytes), 0);
   ClearSpatial;
@@ -666,12 +759,14 @@ begin
     if not GroundUploadPending then
     begin
       { Partial data is never eligible for drawing or contact queries. }
+      RegisterGroundTransfer(Self);
       GroundUploadPending := True;
       FillChar(GroundUploadedBytes, SizeOf(GroundUploadedBytes), 0);
       FreeAndNil(Vao);
       DeformedTopologyId := NextDeformedTopologyId;
       DeformedGeometryId := NextDeformedTopologyId;
     end;
+    if ActiveGroundTransfer <> Self then Exit;
     if not UploadGround then Exit;
     GroundTransferred := True;
     GroundUploadCompletedFrame := TFramesPerSecond.RenderFrameId;
@@ -762,6 +857,9 @@ begin
       Vao := TVertexArrayObject.Create(nil);
   end;
 
+  {$ifndef OpenGLES}
+  if GroundUploadPending then UnregisterGroundTransfer(Self);
+  {$endif}
   GroundUploadPending := False;
   VboToReload := [];
 end;

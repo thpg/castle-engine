@@ -250,14 +250,10 @@ begin
     Deferred := Cache.GroundUploadPending;
     Exit(SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount));
   end;
-  if UsesStagedGroundUpload then
+  if UsesStagedGroundUpload and not BeginGroundArrays then
   begin
-    if GroundArraysBuildFrame = TFramesPerSecond.RenderFrameId then
-    begin
-      Deferred := true;
-      Exit;
-    end;
-    GroundArraysBuildFrame := TFramesPerSecond.RenderFrameId;
+    Deferred := true;
+    Exit;
   end;
   { The same cache owns both preparations. Never change a valid warm cache,
     and force all VBO data to reload when a later draw completes the layout. }

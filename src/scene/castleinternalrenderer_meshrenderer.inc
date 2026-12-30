@@ -522,12 +522,27 @@ var
   end;
 
   procedure BindSourceCoordinates;
+  var
+    AliasAttrib: TGLSLAttribute;
   begin
     CurrentMeshShader.AttributeCastle_Vertex.EnableArrayVector3(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Position));
 
     if Shader.NeedsNormals then
     begin
       CurrentMeshShader.AttributeCastle_Normal.EnableArrayVector3(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Normal));
+    end;
+
+    { An unlit effect may still consume object-space normals. The source
+      coordinate VBO is already bound here. Ignore depth-only passes that
+      optimized this input away. Opt in on static geometry only. }
+    if Arrays.NormalAttributeAlias <> '' then
+    begin
+      AliasAttrib := CurrentMeshShader.AttributeOptional(Arrays.NormalAttributeAlias);
+      if AliasAttrib.Location <> -1 then
+      begin
+        AliasAttrib.EnableArrayVector3(Vao, Arrays.CoordinateSize, PtrUInt(Arrays.Normal));
+        TrackAttribute(AliasAttrib);
+      end;
     end;
 
     if Arrays.HasTangent then

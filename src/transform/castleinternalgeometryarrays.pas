@@ -24,6 +24,11 @@ uses Generics.Collections,
   CastleUtils, CastleVectors, CastleTriangles, CastleRenderOptions,
   CastleInternalGLUtils;
 
+const
+  { Opt-in X3D metadata. Expose a static mesh's existing object-space
+    per-vertex normals under an additional GLSL input name. }
+  CastleNormalAttributeKey = 'castle.normalAttribute';
+
 type
   { Primitive geometry types. Analogous to OpenGL / OpenGLES primitives. }
   TGeometryPrimitive = (
@@ -180,6 +185,7 @@ type
     function GLSLAttributeIndex(const AType: TGeometryAttribType;
       const A: TGeometryAttrib; const Index: Cardinal): PtrUInt; overload;
   public
+    NormalAttributeAlias: String;
     { Vertex expansion map retained after FreeData for immutable profile streams. }
     SourceCoordinateIndices:TCardinalList;
     constructor Create;

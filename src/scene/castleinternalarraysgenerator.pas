@@ -24,6 +24,15 @@ uses CastleShapes, X3DNodes, X3DFields, CastleUtils, CastleInternalGeometryArray
   CastleVectors;
 
 type
+  { Optional immutable, procedural input. Nonzero StreamCount overrides
+    FdValue for rendering. WriteStream must be repeatable after context
+    loss and must write exactly NumComponents floats per element.
+    Unrelated FloatVertexAttribute nodes use the original path. }
+  TCastleFloatAttributeStream = class(TFloatVertexAttributeNode)
+    function StreamCount: SizeInt; virtual; abstract;
+    procedure WriteStream(const Dest: Pointer; const Stride: SizeInt); virtual; abstract;
+  end;
+
   { Generate TGeometryArrays for a shape. This is the basis
     of our renderer, TRenderer will pass such arrays to OpenGL.
     Geometry must be based on coordinates when using this,
@@ -836,6 +845,8 @@ var
 begin
   Arrays := TGeometryArrays.Create;
   Result := Arrays;
+  if Geometry <> nil then
+    Arrays.NormalAttributeAlias := Geometry.MetadataString[CastleNormalAttributeKey];
 
   { no geometry if coordinates are empty. Leave empty Arrays. }
   if Coord = nil then Exit;
@@ -2326,6 +2337,9 @@ var
   I: Integer;
   NumComponents: Integer;
   AttributeName: String;
+  Stream: TCastleFloatAttributeStream;
+  Scratch: array of Single;
+  N: SizeInt;
 begin
   inherited;
   for I := 0 to High(Attribs) do
@@ -2337,6 +2351,25 @@ begin
     if Attribs[I].Node is TFloatVertexAttributeNode then
     begin
       NumComponents := TFloatVertexAttributeNode(Attribs[I].Node).NumComponents;
+      if Attribs[I].Node is TCastleFloatAttributeStream then
+      begin
+        Stream := TCastleFloatAttributeStream(Attribs[I].Node);
+        N := Stream.StreamCount;
+        if N > 0 then
+        begin
+          if Arrays.CoordinatePreserveGeometryOrder and (N = Arrays.Count) then
+            Stream.WriteStream(Pointer(Arrays.GLSLAttribute(Attribs[I].GeometryAttrib)), Arrays.AttributeSize)
+          else
+          begin
+            { The normal remapper also covers expansion into triangle soup. }
+            SetLength(Scratch, N * NumComponents);
+            Stream.WriteStream(@Scratch[0], NumComponents * SizeOf(Single));
+            SetAttrib(AttributeName, Attribs[I].GeometryAttrib, @Scratch[0], NumComponents * SizeOf(Single), N);
+            Scratch := nil;
+          end;
+          Continue;
+        end;
+      end;
       { For NumComponents = 1, each TFloatVertexAttributeNode item is one attribute.
         For NumComponents = 2,3,4:
         Vector attributes in X3D are expressed using TFloatVertexAttributeNode,

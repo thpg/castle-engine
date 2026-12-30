@@ -528,6 +528,9 @@ begin
   FrameProfiler.Start(fmRenderCoreRenderer);
 
   ClassRenderBegin;
+  {$ifndef OpenGLES}
+  AdvanceGroundTransfer;
+  {$endif}
 
   GlobalLights := AGlobalLights;
   RenderingCamera := ARenderingCamera;
@@ -1729,8 +1732,7 @@ begin
       begin
         if not Shape.GroundBuffersUploaded then
         begin
-          if GroundArraysBuildFrame = TFramesPerSecond.RenderFrameId then Exit;
-          GroundArraysBuildFrame := TFramesPerSecond.RenderFrameId;
+          if not BeginGroundArrays then Exit;
         end;
         if Shape.Cache.SurfaceQueryOnly then
           Shape.Cache.InvalidateVertexData(AllVboTypes);
