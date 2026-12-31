@@ -25,6 +25,10 @@ type
     This is just TList class from Generics.Collections, with some useful helpers. }
   {$ifdef FPC}generic{$endif}
   TStructList<T> = class({$ifdef FPC}specialize{$endif} TList<T>)
+    {$ifdef FPC}
+  private
+    FInternalStaticStorage: Boolean;
+    {$endif}
   public
     type
       PtrT = ^T;
@@ -37,10 +41,14 @@ type
       PTypeList = ^TTypeList;
 
     {$ifdef FPC}
+    destructor Destroy; override;
     { Move an exclusively owned dynamic array into a new, empty list.
       Intended for unpublished numeric data, without item notifications.
       Returns false if the list must be populated through its normal API. }
     function InternalAdoptArray(var Source: specialize TArray<T>): Boolean;
+    { For a sealed numeric list only. Retain the storage independently of
+      the node lifetime. Count, not capacity, is the valid prefix. }
+    function InternalStaticArray: specialize TArray<T>; inline;
     {$endif}
 
     { Access the list contents through a pointer to an array of items.
@@ -177,6 +185,26 @@ type
 { TStructList ---------------------------------------------------------------- }
 
 {$ifdef FPC}
+destructor TStructList.Destroy;
+begin
+  { FPC TList.Destroy shrinks Count through DeleteRange. That routine
+    moves the elements into temporary storage and clears the old bytes,
+    even if another thread holds a reference to the dynamic array.
+    Release only our reference for explicitly sealed numeric stores.
+    Other lists retain their ordinary deletion notifications. }
+  if FInternalStaticStorage and not Assigned(OnNotify) then
+    FLength := 0;
+  inherited;
+end;
+
+function TStructList.InternalStaticArray: specialize TArray<T>;
+begin
+  if Assigned(OnNotify) then
+    Exit(Copy(FItems, 0, Count));
+  FInternalStaticStorage := True;
+  Result := FItems;
+end;
+
 function TStructList.InternalAdoptArray(var Source: specialize TArray<T>): Boolean;
 begin
   Result := (Count = 0) and (Capacity = 0) and not Assigned(OnNotify);

@@ -176,6 +176,10 @@ uses Classes, SysUtils, Generics.Collections,
   CastleInternalGeometryArrays, CastleInternalArraysGenerator, CastleRendererInternalShader,
   CastleRendererInternalTextureEnv, CastleBoxes, CastleTransform, CastleRenderOptions,
   CastleInternalShadowMaps, CastleInternalMeshIndexRanges, CastleInternalSpatialIndexStream,
+  {$if defined(FPC) and defined(WINDOWS) and not defined(OpenGLES) and not defined(GLIndexesShort)}
+  {$define STATIC_MESH_WORKER}
+  CastleInternalStaticMesh,
+  {$endif}
   CastleInternalSharedGeometry, CastleInternalResourceWarmup, CastleRenderInstance, CastleRenderInstanceGeometry;
 
 {$define read_interface}

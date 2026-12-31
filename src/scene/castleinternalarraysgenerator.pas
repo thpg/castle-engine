@@ -28,7 +28,13 @@ type
     FdValue for rendering. WriteStream must be repeatable after context
     loss and must write exactly NumComponents floats per element.
     Unrelated FloatVertexAttribute nodes use the original path. }
+  TCastleFloatStreamSnapshot = class
+    procedure WriteStream(const Dest:Pointer; const Stride:SizeInt); virtual; abstract;
+  end;
+
   TCastleFloatAttributeStream = class(TFloatVertexAttributeNode)
+    { Optional retained numeric data. Nil keeps the standard generator. }
+    function StaticSnapshot:TCastleFloatStreamSnapshot; virtual;
     function StreamCount: SizeInt; virtual; abstract;
     procedure WriteStream(const Dest: Pointer; const Stride: SizeInt); virtual; abstract;
   end;
@@ -836,6 +842,11 @@ begin
   Check(Geometry.InternalCoord(State, FCoord),
     'TAbstractCoordinateRenderer is only for coordinate-based nodes');
   CoordIndex := Geometry.CoordIndexField;
+end;
+
+function TCastleFloatAttributeStream.StaticSnapshot: TCastleFloatStreamSnapshot;
+begin
+  Result:=nil;
 end;
 
 function TArraysGenerator.GenerateArrays: TGeometryArrays;

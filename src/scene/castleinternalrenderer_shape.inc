@@ -51,6 +51,9 @@
 
     Cache: TShapeCache;
     function GroundBuffersUploaded: Boolean;
+    { Best-effort preparation of sealed, moderately sized, untextured
+      vertex streams. No upload, draw or shader creation here. }
+    procedure PrefetchStaticMesh(const RenderOptions: TCastleRenderOptions);
 
     { Read-only access for GPU surface queries. Borrowed GL names remain owned
       by the renderer and must be refreshed after a context/cache rebuild. }
@@ -209,6 +212,40 @@ begin
     Result:=Cache.ProfileStreams(TCastleRenderVertexData(Data)).GeometryId;
 end;
 
+procedure TX3DRendererShape.PrefetchStaticMesh(const RenderOptions: TCastleRenderOptions);
+{$ifdef STATIC_MESH_WORKER}
+var
+  Job:TStaticMeshJob;
+  Unused:TGeometryArrays;
+  UnusedBounds:TStaticMeshIndexRanges;
+  Geo:TIndexedFaceSetNode;
+begin
+  if not (Geometry is TIndexedFaceSetNode) or (ParentScene=nil) or
+     (Cache<>nil) or (State.Skin<>nil) or DynamicGeometry or
+     RenderOptions.ShareSourceGeometry or not ApplicationProperties.IsGLContextOpen or
+     not SpatialIndexBuffersSupported then Exit;
+  Geo:=TIndexedFaceSetNode(Geometry);
+  if not CanPrefetchStaticMesh(Geo) or (Geo.TexCoord<>nil) or UsesStagedGroundUpload or
+     not Geo.MetadataBoolean['castle.staticMeshWorker'] then Exit;
+  Job:=nil;
+  try
+    PrepareStaticMesh(Job,Geo,0,Assigned(glMultiDrawElements),Unused,UnusedBounds,
+      Geo.InternalTangent<>nil,True);
+    if Job=nil then Exit;
+    TSurfaceQueryTransformAccess(ParentScene).RegisterGLContextClose;
+    Cache:=RendererCache.Shape_IncReference(Self,RenderOptions);
+    if (Cache.StaticJob=nil) and (Cache.Arrays=nil) and not Cache.SurfaceQueryOnly then
+    begin
+      Cache.StaticJob:=Job;
+      Job:=nil;
+    end;
+  finally CancelStaticMesh(Job) end;
+end;
+{$else}
+begin
+end;
+{$endif}
+
 function TX3DRendererShape.PrepareSurfaceQueryBuffers(
   const RenderOptions: TCastleRenderOptions; out Deferred: Boolean): Boolean;
 {$ifdef CASTLE_WEBGL}
@@ -225,6 +262,9 @@ var
   GeneratorClass: TArraysGeneratorClass;
   Generator: TArraysGenerator;
   OldArray, OldIndex: GLint;
+  {$ifdef STATIC_MESH_WORKER}
+  StaticSlot:Boolean;
+  {$endif}
 begin
   Deferred := false;
   if SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount) then
@@ -250,7 +290,34 @@ begin
     Deferred := Cache.GroundUploadPending;
     Exit(SurfaceQueryBuffers(Coordinates, Indices, Stride, VertexCount, IndexCount));
   end;
-  if UsesStagedGroundUpload and not BeginGroundArrays then
+  {$ifdef STATIC_MESH_WORKER}
+  StaticSlot:=False;
+  { Never generate a duplicate set of buffers while the terrain worker
+    holds a snapshot. A query-only pass can also publish the completed job. }
+  if UsesStagedGroundUpload and not Cache.SurfaceQueryOnly and
+     (Cache.Arrays=nil) and (TIndexedFaceSetNode(Geometry).TexCoord=nil) then
+  begin
+    if Cache.StaticJob<>nil then
+    begin
+      if not Cache.StaticJob.Ready or not BeginGroundArrays then
+      begin Deferred:=True;Exit end;
+      StaticSlot:=True;
+    end;
+    case PrepareStaticMesh(Cache.StaticJob,TIndexedFaceSetNode(Geometry),0,
+        Assigned(glMultiDrawElements),Cache.Arrays,Cache.StaticBounds) of
+      smsPending:begin Deferred:=True;Exit end;
+      smsReady:begin
+        LoadArraysToVbo(True);
+        Deferred:=Cache.GroundUploadPending;
+        Exit(SurfaceQueryBuffers(Coordinates,Indices,Stride,VertexCount,IndexCount));
+      end;
+    end;
+  end;
+  {$endif}
+  { An unsupported result may already have reserved this frame's slot.
+    Reuse it for the ordinary generator instead of resubmitting forever. }
+  if UsesStagedGroundUpload and {$ifdef STATIC_MESH_WORKER}not StaticSlot and {$endif}
+    not BeginGroundArrays then
   begin
     Deferred := true;
     Exit;
@@ -447,7 +514,7 @@ end;
 procedure TX3DRendererShape.LoadArraysToVbo(const AllowStagedGround: Boolean);
 begin
   Assert(Cache <> nil);
-  Cache.LoadArraysToVbo(DynamicGeometry, AllowStagedGround and not GroundBuffersUploaded);
+  Cache.LoadArraysToVbo(DynamicGeometry, AllowStagedGround and (Cache.GroundUploadPending or not GroundBuffersUploaded));
 end;
 
 {$endif}

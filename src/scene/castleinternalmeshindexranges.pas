@@ -10,6 +10,9 @@ interface
 uses CastleVectors, CastleBoxes, CastleFrustum, CastleInternalGeometryArrays;
 
 type
+  { Optional strictly increasing triangle ends of spatially coherent opaque
+    groups. The last end must cover the whole index stream. }
+  TOpaqueGroupEnds = array of LongInt;
   TMeshIndexRange = record
     First, Count: Cardinal;
   end;
@@ -24,6 +27,8 @@ type
       end;
     var
       FNodes: array of TNode;
+      FBucket: array of Byte;
+      FDepthScale: Single;
       FRanges: array of TMeshIndexRange;
       FDrawCounts: array of LongInt;
       FDrawOffsets: array of Pointer;
@@ -36,13 +41,15 @@ type
       FViewGap: Cardinal;
       FViewMaxRanges: Integer;
       FPositiveCorner: array[TFrustumPlane, 0..2] of Byte;
+    procedure FillDrawArrays;
     procedure AppendRange(const First, Count: Cardinal);
     procedure SelectNode(const Index: Integer; PlaneMask: Byte);
     function GetRange(const Index: Integer): TMeshIndexRange;
     function GetDrawCounts: PLongInt;
     function GetDrawOffsets: Pointer;
   public
-    constructor Create(const Arrays: TGeometryArrays; const Padding: Single);
+    constructor Create(const Arrays: TGeometryArrays; const Padding: Single;
+      const OpaqueGroupEnds: TOpaqueGroupEnds = nil);
     { Recomputed for each render pass, using that pass's actual matrices.
       Returned ranges are ascending, non-overlapping, and triangle-aligned. }
     procedure Select(const Frustum: TFrustum;
@@ -55,7 +62,9 @@ type
     property RangeCount: Integer read FRangeCount;
     property Ranges[const Index: Integer]: TMeshIndexRange read GetRange;
     { OpenGL-compatible arrays. Counts are signed 32-bit, offsets are
-      pointer-sized byte offsets into the unchanged element VBO. }
+      pointer-sized byte offsets into the unchanged element VBO.
+      For explicitly opaque groups, only these two arrays are submitted
+      near first. Ranges[] always retains its original ascending order. }
     property DrawCounts: PLongInt read GetDrawCounts;
     property DrawOffsets: Pointer read GetDrawOffsets;
   end;
@@ -68,21 +77,29 @@ const
   LeafTriangles = 512;
 
 constructor TStaticMeshIndexRanges.Create(const Arrays: TGeometryArrays;
-  const Padding: Single);
+  const Padding: Single; const OpaqueGroupEnds: TOpaqueGroupEnds);
 var
   TriangleCount: Cardinal;
+  Groups, G: Integer;
 
-  function BuildNode(const FirstTriangle, Count: Cardinal): Integer;
+  function BuildNode(const First, Units: Cardinal): Integer;
   var
-    I, VertexIndex, Half: Cardinal;
+    I, VertexIndex, Half, FirstTriangle, Count: Cardinal;
     Left, Right: Integer;
     B: TBox3D;
   begin
     Result := FNodeCount;
     Inc(FNodeCount);
+    if Groups > 0 then
+    begin
+      if First=0 then FirstTriangle:=0 else FirstTriangle:=OpaqueGroupEnds[First-1];
+      Count:=Cardinal(OpaqueGroupEnds[First+Units-1])-FirstTriangle;
+    end else begin
+      FirstTriangle:=First; Count:=Units;
+    end;
     FNodes[Result].First := FirstTriangle * 3;
     FNodes[Result].Count := Count * 3;
-    if Count <= LeafTriangles then
+    if (Units=1) or ((Groups=0) and (Count <= LeafTriangles)) then
     begin
       B := TBox3D.Empty;
       for I := FirstTriangle * 3 to (FirstTriangle + Count) * 3 - 1 do
@@ -90,14 +107,16 @@ var
         VertexIndex := Arrays.Indexes[I];
         B.Include(Arrays.Position(VertexIndex)^);
       end;
-      FNodes[Result].Bounds := B.Grow(Max(0, Padding));
+      { Rounding when extracting a normalised plane can put a point
+        exactly on it a fraction of a millimetre outside. }
+      FNodes[Result].Bounds := B.Grow(Max(0.001, Padding));
       FNodes[Result].Left := -1;
       FNodes[Result].Right := -1;
     end else
     begin
-      Half := Count div 2;
-      Left := BuildNode(FirstTriangle, Half);
-      Right := BuildNode(FirstTriangle + Half, Count - Half);
+      Half := Units div 2;
+      Left := BuildNode(First, Half);
+      Right := BuildNode(First + Half, Units - Half);
       FNodes[Result].Left := Left;
       FNodes[Result].Right := Right;
       B := FNodes[Left].Bounds;
@@ -117,10 +136,24 @@ begin
     Exit;
   end;
   TriangleCount := FIndexCount div 3;
-  { A balanced split has less than twice the rounded-up leaf count;
-    two nodes per leaf fit this conservative reservation. }
-  SetLength(FNodes, 4 * ((TriangleCount + LeafTriangles - 1) div LeafTriangles));
-  BuildNode(0, TriangleCount);
+  Groups:=Length(OpaqueGroupEnds);
+  if (Groups<2) or (Groups>16384) or
+     (OpaqueGroupEnds[Groups-1]<>Int64(TriangleCount)) then Groups:=0;
+  for G:=0 to Groups-1 do
+    if (OpaqueGroupEnds[G]<=0) or ((G>0) and
+       (OpaqueGroupEnds[G]<=OpaqueGroupEnds[G-1])) then begin Groups:=0;Break end;
+  if Groups>0 then
+  begin
+    SetLength(FNodes,2*Groups-1);
+    SetLength(FBucket,Groups);
+    BuildNode(0,Groups);
+    FDepthScale:=255/Max(0.01,FNodes[0].Bounds.Size.Length);
+  end else begin
+    { A balanced split has less than twice the rounded-up leaf count;
+      two nodes per leaf fit this conservative reservation. }
+    SetLength(FNodes, 4 * ((TriangleCount + LeafTriangles - 1) div LeafTriangles));
+    BuildNode(0, TriangleCount);
+  end;
   SetLength(FNodes, FNodeCount);
   SetLength(FRanges, (FNodeCount + 1) div 2);
   SetLength(FDrawCounts, Length(FRanges));
@@ -130,7 +163,7 @@ end;
 procedure TStaticMeshIndexRanges.AppendRange(const First, Count: Cardinal);
 var Gap: Cardinal;
 begin
-  if FRangeCount > 0 then
+  if (FRangeCount > 0) and (Length(FBucket)=0) then
   begin
     Gap := First - (FRanges[FRangeCount - 1].First + FRanges[FRangeCount - 1].Count);
     if Gap <= FMergeGapIndices then
@@ -149,9 +182,11 @@ end;
 procedure TStaticMeshIndexRanges.SelectNode(const Index: Integer; PlaneMask: Byte);
 var Plane: TFrustumPlane; Bit: Byte; P: PVector4; B: ^TBox3D;
   X, Y, Z: Byte;
+  V: TVector3;
 begin
   Inc(FTestedNodes);
   B := @FNodes[Index].Bounds;
+  if PlaneMask<>0 then
   for Plane := Low(Plane) to High(Plane) do
   begin
     Bit := 1 shl Ord(Plane);
@@ -168,9 +203,20 @@ begin
        P^.Z * B^.Data[1-Z].Z + P^.W > 0 then
       PlaneMask := PlaneMask and not Bit;
   end;
-  if (PlaneMask = 0) or (FNodes[Index].Left < 0) then
-    AppendRange(FNodes[Index].First, FNodes[Index].Count)
-  else
+  if ((PlaneMask = 0) and (Length(FBucket)=0)) or (FNodes[Index].Left < 0) then
+  begin
+    if Length(FBucket)<>0 then
+    begin
+      { Clip-space depth increases along the near plane's inward normal.
+        Measure relative to the mesh centre to avoid changing buckets on
+        translation. Never reorder triangles belonging to one group. }
+      P:=@FFrustum.Planes[fpNear];
+      V:=B^.Center-FNodes[0].Bounds.Center;
+      FBucket[FRangeCount]:=EnsureRange(Trunc(128+FDepthScale*
+        (P^.X*V.X+P^.Y*V.Y+P^.Z*V.Z)),0,255);
+    end;
+    AppendRange(FNodes[Index].First, FNodes[Index].Count);
+  end else
   begin
     SelectNode(FNodes[Index].Left, PlaneMask);
     SelectNode(FNodes[Index].Right, PlaneMask);
@@ -179,7 +225,7 @@ end;
 
 procedure TStaticMeshIndexRanges.Select(const Frustum: TFrustum;
   const MergeGapTriangles: Cardinal; const MaxDrawRanges: Integer);
-var Plane: TFrustumPlane; Mask: Byte; I: Integer;
+var Plane: TFrustumPlane; Mask: Byte;
 begin
   FViewValid := False;
   FFrustum := Frustum;
@@ -199,16 +245,37 @@ begin
   { A fragmented or almost completely visible mesh is cheaper as its
     original single draw. This fallback only adds invisible triangles. }
   if (FRangeCount > Max(1, MaxDrawRanges)) or
-     ((FRangeCount > 1) and (QWord(FSelectedIndexCount) * 10 >= QWord(FIndexCount) * 9)) then
+     ((Length(FBucket)=0) and (FRangeCount > 1) and (QWord(FSelectedIndexCount) * 10 >= QWord(FIndexCount) * 9)) then
   begin
     FRangeCount := 0;
     FSelectedIndexCount := 0;
     AppendRange(0, FIndexCount);
   end;
-  for I := 0 to FRangeCount - 1 do
+  FillDrawArrays;
+end;
+
+procedure TStaticMeshIndexRanges.FillDrawArrays;
+var Offset:array[Byte] of Integer;
+    I,J,Sum,N:Integer;
+    Ordered:Boolean;
+begin
+  { Stable counting sort with no allocation or changes to the VBO. }
+  Ordered:=(Length(FBucket)<>0) and (FRangeCount>1);
+  if Ordered then
   begin
-    FDrawCounts[I] := FRanges[I].Count;
-    FDrawOffsets[I] := Pointer(PtrUInt(FRanges[I].First) * SizeOf(TGeometryIndex));
+    FillChar(Offset,SizeOf(Offset),0);
+    for I:=0 to FRangeCount-1 do Inc(Offset[FBucket[I]]);
+    Sum:=0;
+    for I:=0 to High(Offset) do begin
+      N:=Offset[I];Offset[I]:=Sum;Inc(Sum,N);
+    end;
+  end;
+  for I:=0 to FRangeCount-1 do
+  begin
+    if Ordered then begin J:=Offset[FBucket[I]];Inc(Offset[FBucket[I]]) end
+    else J:=I;
+    FDrawCounts[J]:=FRanges[I].Count;
+    FDrawOffsets[J]:=Pointer(PtrUInt(FRanges[I].First)*SizeOf(TGeometryIndex));
   end;
 end;
 

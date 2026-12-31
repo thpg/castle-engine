@@ -1706,6 +1706,10 @@ var
   CoordinateRenderer: TBaseCoordinateRenderer;
   PrepareTick, PrepareMs: QWord;
   PrepareBytes: Int64;
+  {$ifdef STATIC_MESH_WORKER}
+  StaticPrepared,StaticSlot:Boolean;
+  PreparedArrays:TGeometryArrays;
+  {$endif}
 begin
   { No point preparing VBO for clones, clones will need own VBOs anyway. }
   if RenderMode = rmPrepareRenderClones then
@@ -1730,10 +1734,43 @@ begin
     begin
       if Shape.Cache.SurfaceQueryOnly or not FastUpdateArrays(Shape) then
       begin
-        if not Shape.GroundBuffersUploaded then
+        {$ifdef STATIC_MESH_WORKER}
+        StaticPrepared:=False;StaticSlot:=False;
+        if (Shape.Cache.Arrays=nil) and not Shape.Cache.SurfaceQueryOnly and
+           not Shape.DynamicGeometry and not Shape.Cache.RenderOptions.ShareSourceGeometry and
+           not FogVolumetric and (Shape.State.Skin=nil) and
+           (Shape.Geometry is TIndexedFaceSetNode) and SpatialIndexBuffersSupported and
+           (Shape.UsesStagedGroundUpload or Shape.Geometry.MetadataBoolean['castle.staticMeshWorker']) then
         begin
-          if not BeginGroundArrays then Exit;
-        end;
+          if Shape.Cache.StaticJob<>nil then begin
+            if Shape.Cache.StaticJob.Prefetched then begin
+              { A late prefetch must not hide a small object on a camera cut.
+                Fall back to the original immediate generator without a wait. }
+              if not Shape.Cache.StaticJob.Ready then CancelStaticMesh(Shape.Cache.StaticJob);
+            end else begin
+              if not Shape.Cache.StaticJob.Ready then Exit;
+              if not BeginGroundArrays then Exit;
+              StaticSlot:=True;
+            end;
+          end;
+          case PrepareStaticMesh(Shape.Cache.StaticJob,TIndexedFaceSetNode(Shape.Geometry),
+            TexCoordsNeeded,Assigned(glMultiDrawElements),PreparedArrays,Shape.Cache.StaticBounds,
+            Shape.BumpMappingUsed) of
+            smsPending:Exit;
+            smsReady:begin
+              StaticPrepared:=True;
+              Shape.Cache.Arrays:=PreparedArrays;
+              if GetEnvironmentVariable('REZVIVO_TILE_MOUNT_PROFILE')='1' then
+                WritelnLog('ResourcePrepare','stage=worker_arrays shape="%s" vertices=%d uv=%d',
+                  [Shape.NiceName,PreparedArrays.Count,TexCoordsNeeded]);
+            end;
+          end;
+        end else if Shape.Cache.StaticJob<>nil then CancelStaticMesh(Shape.Cache.StaticJob);
+        if not StaticPrepared then begin
+          if not StaticSlot and not Shape.GroundBuffersUploaded and not BeginGroundArrays then Exit;
+        {$else}
+        if not Shape.GroundBuffersUploaded and not BeginGroundArrays then Exit;
+        {$endif}
         if Shape.Cache.SurfaceQueryOnly then
           Shape.Cache.InvalidateVertexData(AllVboTypes);
         { REZVIVO: no timers on the normal cached render path. Include the
@@ -1751,6 +1788,9 @@ begin
           Shape.Cache.Arrays := Generator.GenerateArrays;
         finally FreeAndNil(Generator) end;
         PrepareMs := GetTickCount64 - PrepareTick;
+        {$ifdef STATIC_MESH_WORKER}
+        end else PrepareMs:=0;
+        {$endif}
         PrepareBytes := Int64(Shape.Cache.Arrays.Count) *
           (Shape.Cache.Arrays.CoordinateSize + Shape.Cache.Arrays.AttributeSize) +
           Int64(Shape.Cache.Arrays.IndexesCount) * SizeOf(TGLIndex);
@@ -1763,6 +1803,9 @@ begin
         { Always after recreating Shape.Cache.Arrays, reload Shape.Cache.Vbo contents.
           This also clears VboToReload. }
         PrepareTick := GetTickCount64;
+        {$ifdef STATIC_MESH_WORKER}
+        if StaticPrepared and StaticSlot then Shape.Cache.LoadArraysToVbo(False,True) else
+        {$endif}
         Shape.LoadArraysToVbo(True);
         Shape.Cache.SurfaceQueryOnly := false;
         PrepareMs := GetTickCount64 - PrepareTick;

@@ -404,6 +404,11 @@ type
       -- you should not need the data anymore, once loaded to VBO. }
     procedure FreeData;
 
+    { Same postcondition as FreeData. Only move the three numeric upload
+      buffers. The caller owns the returned object and may release it on a
+      worker thread. Layout, offsets and cached index count stay here. }
+    function DetachUploadData: TObject;
+
     { Was FreeData called. }
     property DataFreed: boolean read FDataFreed;
 
@@ -890,6 +895,35 @@ end;
 function TGeometryArrays.GLSLAttributeMatrix4(const A: TGeometryAttrib; const Index: Cardinal = 0): PMatrix4;
 begin
   Result := PMatrix4(GLSLAttributeIndex(atMatrix4, A, Index));
+end;
+
+type
+  TGeometryUploadData = class
+    Indexes: TGeometryIndexList;
+    Coordinates, Attributes: Pointer;
+    destructor Destroy; override;
+  end;
+
+destructor TGeometryUploadData.Destroy;
+begin
+  FreeAndNil(Indexes);
+  FreeMemNiling(Coordinates);
+  FreeMemNiling(Attributes);
+  inherited;
+end;
+
+function TGeometryArrays.DetachUploadData: TObject;
+var Buffers: TGeometryUploadData;
+begin
+  Buffers := TGeometryUploadData.Create;
+  Buffers.Indexes := FIndexes;
+  Buffers.Coordinates := FCoordinateArray;
+  Buffers.Attributes := FAttributeArray;
+  FIndexes := nil;
+  FCoordinateArray := nil;
+  FAttributeArray := nil;
+  FreeData;
+  Result := Buffers;
 end;
 
 procedure TGeometryArrays.FreeData;

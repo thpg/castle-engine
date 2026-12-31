@@ -146,6 +146,10 @@
     { Small CPU hierarchy over unchanged indexed triangle ranges, only
       present on static geometry explicitly marked by its producer. }
     IndexRangeCulling: TStaticMeshIndexRanges;
+    {$ifdef STATIC_MESH_WORKER}
+    StaticJob:TStaticMeshJob;
+    StaticBounds:TStaticMeshIndexRanges;
+    {$endif}
     SpatialJob: TSpatialMeshJob;
     SpatialStream: TSpatialMeshIndexStream;
     SpatialVbo, SpatialIndirectVbo: TGLBuffer;
@@ -447,6 +451,10 @@ procedure TShapeCache.GLContextClose;
 var
   I: TVboType;
 begin
+  {$ifdef STATIC_MESH_WORKER}
+  CancelStaticMesh(StaticJob);
+  FreeAndNil(StaticBounds);
+  {$endif}
   {$ifndef OpenGLES}
   if GroundUploadPending then
   begin
@@ -491,6 +499,10 @@ end;
 
 procedure TShapeCache.InvalidateVertexData(const Changed: TVboTypes);
 begin
+  {$ifdef STATIC_MESH_WORKER}
+  CancelStaticMesh(StaticJob);
+  FreeAndNil(StaticBounds);
+  {$endif}
   {$ifndef OpenGLES}
   if GroundUploadPending then
   begin
@@ -788,18 +800,23 @@ begin
     SpatialJob:=QueueSpatialMesh(Arrays,Geometry.MetadataDouble['castle.staticIndexRangePadding']);
   {$endif}
   FreeAndNil(IndexRangeCulling);
+  {$ifdef STATIC_MESH_WORKER}
+  IndexRangeCulling:=StaticBounds;
+  StaticBounds:=nil;
+  {$endif}
   { The individual-draw fallback was slower in measurements. GLES and
     desktop drivers without multi-draw keep the original single draw and
     do not pay the hierarchy's construction or memory cost. }
   {$ifndef OpenGLES}
-  if GLFeatures.VertexBufferObject and Assigned(glMultiDrawElements) and
+  if (IndexRangeCulling=nil) and GLFeatures.VertexBufferObject and Assigned(glMultiDrawElements) and
      (not DynamicGeometry) and (Geometry <> nil) and
      Geometry.MetadataBoolean['castle.staticIndexRangeCulling'] and
      (Arrays <> nil) and (not Arrays.DataFreed) and
      (Arrays.Primitive = gpTriangles) and (Arrays.Counts = nil) and
      (Arrays.Indexes <> nil) and (Arrays.Indexes.Count >= 4096 * 3) then
     IndexRangeCulling := TStaticMeshIndexRanges.Create(Arrays,
-      Geometry.MetadataDouble['castle.staticIndexRangePadding']);
+      Geometry.MetadataDouble['castle.staticIndexRangePadding']
+      {$ifdef STATIC_MESH_WORKER},OpaqueMeshGroups(Geometry){$endif});
   {$endif}
 
   if GLFeatures.VertexBufferObject then
@@ -851,7 +868,10 @@ begin
     end;
     VboAllocatedUsage := DataUsage;
 
-    Arrays.FreeData;
+    {$ifdef STATIC_MESH_WORKER}
+    if GroundTransferred then ReleaseStaticUpload(Arrays) else
+    {$endif}
+      Arrays.FreeData;
 
     if GLFeatures.VertexArrayObject and (Vao = nil) then
       Vao := TVertexArrayObject.Create(nil);

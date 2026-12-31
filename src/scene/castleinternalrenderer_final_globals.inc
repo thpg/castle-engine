@@ -57,7 +57,11 @@ var
   { Optional conservative overdraw experiment. Zero keeps every rejected
     gap; e.g. 512 bridges gaps of at most 512 invisible triangles. }
   StaticIndexCullMergeGapTriangles: Cardinal = 0;
-  StaticIndexCullMultiDrawMaxRanges: Integer = 1024;
+  { The stream consists of tightly packed subranges of a shared VBO.
+    A dense tile may need several thousand ranges. The backend submits
+    them in a single multi-draw, without changing triangle order. }
+  StaticIndexCullMultiDrawMaxRanges: Integer =
+    {$if defined(WINDOWS) and not defined(OpenGLES)}8192{$else}1024{$endif};
   StaticIndexCullPasses: QWord = 0;
   StaticIndexCullCandidateIndices: QWord = 0;
   StaticIndexCullSubmittedIndices: QWord = 0;
