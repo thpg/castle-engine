@@ -14,7 +14,14 @@
 #else
   uniform sampler2D screen;
   #ifdef DEPTH
-    uniform sampler2D screen_depth;
+    /* GLES sampler precision controls the fetch result independently of
+       float precision. Keep depth differences for contact shadows, while
+       leaving ordinary colour samples at the device default. */
+    #if defined(GL_ES) && defined(GL_FRAGMENT_PRECISION_HIGH)
+      uniform highp sampler2D screen_depth;
+    #else
+      uniform sampler2D screen_depth;
+    #endif
   #endif
 #endif
 
